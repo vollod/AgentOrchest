@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Orchestrator · desktop concept</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="shell.css">
+</head>
+<body data-theme="Graphite">
+<div class="concept">Desktop concept: click around; themes top right</div>
+<div class="app">
+  <aside class="side" id="sh-side"></aside>
+  <div class="mainwrap">
+    <div class="top">
+      <button class="iconbtn menu" id="sh-menu" title="Menu">☰</button>
+      <span class="load" id="sh-load"></span>
+      <b id="sh-title"></b>
+      <div class="tools" id="sh-tools"></div>
+      <div class="themes" id="sh-themes" title="Theme"></div>
+    </div>
+    <main id="sh-page"></main>
+    <div class="statusbar"><span id="sh-status"></span><span>NO TASK YET</span></div>
+  </div>
+</div>
+<div class="scrim" id="sh-scrim"></div>
+<div class="overlay" id="sh-overlay" hidden></div>
+<div class="toast" id="sh-toast"></div>
+<script src="shell.js"></script>
+</body>
+</html>

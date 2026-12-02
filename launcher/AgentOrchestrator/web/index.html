@@ -1,0 +1,796 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Orchestrator">
+<meta name="theme-color" content="#1E1E1E">
+<title>Agent Orchestrator</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="js/i18n.js"></script>
+<script type="module" src="js/main.js"></script>
+<script type="module" src="js/chats.js"></script>
+<script type="module" src="js/code.js"></script>
+<script type="module" src="js/chat.js"></script>
+<script type="module" src="js/pcs.js"></script>
+<script type="module" src="js/composer.js"></script>
+<script type="module" src="js/images.js"></script>
+<script type="module" src="js/settings.js"></script>
+<script type="module" src="js/skills.js"></script>
+<script type="module" src="js/agents.js"></script>
+<script type="module" src="js/dictate.js"></script>
+<script type="module" src="js/speak.js"></script>
+</head>
+<body>
+<div class="statusbar-strip" aria-hidden="true"></div>
+
+<div class="shell">
+      <div class="banner" id="bannerOffline" role="status" data-i18n="banner.offline">You're offline. The app reconnects when the network is back.</div>
+      <div class="banner" id="bannerLost" role="status"><span><span data-i18n="banner.cant_reach_pre">Can't reach </span><b data-pc-name data-i18n="banner.this_pc">this PC</b><span data-i18n="banner.cant_reach_post">. Retrying…</span></span><button class="ghosttiny" data-retry data-i18n="banner.retry">Retry now</button><div class="banner-pcs" id="lostPcs"></div></div>
+      <div class="app" id="app">
+        <div class="views" id="views">
+
+          <!-- ============================= CHATS ============================= -->
+          <section class="view on" id="view-chats">
+            <header class="vhead">
+              <button class="iconbtn" data-drawer aria-label="Conversations" data-i18n-aria="nav.conversations"><svg class="ic"><use href="#i-menu"/></svg></button>
+              <div class="vhead-main">
+                <h2 class="vtitle" data-i18n="nav.chats">Chats</h2>
+                <p class="vsub" data-pc-subtitle data-i18n="status.connecting">Connecting…</p>
+              </div>
+              <button class="iconbtn" data-sheet="sheet-search" aria-label="Search" data-i18n-aria="nav.search"><svg class="ic"><use href="#i-search"/></svg></button>
+              <button class="iconbtn" data-newchat aria-label="New chat" data-i18n-aria="nav.new_chat"><svg class="ic"><use href="#i-plus"/></svg></button>
+            </header>
+
+            <div class="vbody nopad">
+              <div class="cols">
+              <div class="col">
+              <div class="segbar">
+                <div class="seg" data-seg="kind">
+                  <button class="on" data-seg-on="all" data-i18n="chats.filter.all">All</button>
+                  <button data-seg-on="chat" data-i18n="chats.filter.chat">Chat</button>
+                  <button data-seg-on="code" data-i18n="chats.filter.code">Code</button>
+                </div>
+              </div>
+
+              <p class="secthead" data-i18n="chats.projects">PROJECTS</p>
+              <div class="list" id="projects">
+              </div>
+              </div><!-- /col -->
+
+              <div class="col">
+              <p class="secthead" data-i18n="chats.recents">RECENTS</p>
+              <div class="list" id="recents">
+              </div>
+
+              <button class="archive-row" data-disclose="archived">
+                <svg class="ic sm"><use href="#i-chevron"/></svg> <span data-i18n="chats.archived">Archived</span> <span class="count">0</span>
+              </button>
+              <div class="list hidden" id="archived">
+              </div>
+
+              <div class="pad">
+                <button class="wide-btn" id="newproject"><svg class="ic"><use href="#i-plus"/></svg> <span data-i18n="chats.new_project">New project</span></button>
+                <button class="wide-btn" data-open="view-code"><svg class="ic"><use href="#i-code"/></svg> <span data-i18n="chats.new_code_chat">New code chat</span></button>
+              </div>
+              </div><!-- /col -->
+              </div><!-- /cols -->
+            </div>
+          </section>
+
+          <!-- ============================= CHAT ============================= -->
+          <section class="view immersive" id="view-chat">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main">
+                <h2 class="vtitle" data-i18n="chat.new_chat">New chat</h2>
+                <p class="vsub"></p>
+              </div>
+              <button class="iconbtn thinktoggle" data-thinking aria-label="View thinking" data-i18n-aria="chat.view_thinking" aria-pressed="true"><svg class="ic"><use href="#i-spark"/></svg></button>
+              <button class="ctxring" id="ctxchat" data-ctx aria-label="Context used" data-i18n-aria="chat.context_used"><span>0%</span></button>
+              <button class="iconbtn" data-sheet="sheet-chatmenu" aria-label="Chat menu" data-i18n-aria="chat.menu_aria"><svg class="ic"><use href="#i-more"/></svg></button>
+            </header>
+
+            <div class="vbody msgs">
+            </div>
+
+            <footer class="composer">
+              <div class="skillpop hidden" id="workerpop"></div>
+              <div class="skillpop hidden" id="skillpop">
+                <p class="skillpop-head" data-i18n="chat.skills">Skills</p>
+              </div>
+              <div class="queue hidden" id="queue"><span class="dot live"></span> <span data-i18n="chat.queued.one">1 message queued</span></div>
+              <div class="attachrow hidden" id="attachrow"></div>
+              <button class="suggest hidden" data-suggest></button>
+              <input type="file" id="photoinput" accept="image/*" multiple hidden>
+              <div class="inputwrap">
+                <textarea id="chatbox" rows="1" placeholder="Enter to send, Shift+Enter for a new line" data-i18n-ph="chat.box_ph"></textarea>
+                <div class="chips" data-chips>
+                  <button class="chip square" data-sheet="sheet-tools" aria-label="More options" data-i18n-aria="common.more_options"><svg class="ic"><use href="#i-plus"/></svg></button>
+                  <button class="chip" id="workerchip" aria-label="Agent" data-i18n-aria="chat.agent_aria" aria-haspopup="menu"><svg class="ic sm"><use href="#i-orb"/></svg> <span data-i18n="chat.worker.lead">Lead</span> <svg class="ic sm"><use href="#i-down"/></svg></button>
+                  <button class="chip" id="visionchip"><svg class="ic sm"><use href="#i-eye"/></svg> <span data-i18n="chat.vision">Vision</span></button>
+                </div>
+                <div class="sendrow">
+                  <button class="chip" id="effortchip" data-sheet="sheet-tools"><svg class="ic sm"><use href="#i-gauge"/></svg> <span data-i18n="chat.effort.default_chip">Effort: Default</span></button>
+                  <button class="stop hidden" id="stopbtn" data-stop aria-label="Stop" data-i18n-aria="common.stop"><svg class="ic"><use href="#i-stop"/></svg></button>
+                  <button class="mic" data-mic aria-label="Dictate" data-i18n-aria="common.dictate"><svg class="ic"><use href="#i-mic"/></svg></button>
+                  <button class="send" id="sendbtn" aria-label="Send" data-i18n-aria="common.send"><svg class="ic"><use href="#i-send"/></svg></button>
+                </div>
+              </div>
+            </footer>
+          </section>
+
+          <!-- ============================= CODE ============================= -->
+          <section class="view immersive" id="view-code">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main">
+                <h2 class="vtitle"></h2>
+                <p class="vsub"></p>
+              </div>
+              <div class="runstrip">
+                <span><span data-i18n="code.task">Task</span> <b id="taskline">–</b></span>
+                <span><span data-i18n="code.task_time">TASK TIME</span> <b id="taskclock">00:00:00</b></span>
+                <span><span data-i18n="code.turn">TURN</span> <b id="turnline">00:00:00</b></span>
+              </div>
+              <button class="iconbtn thinktoggle" data-thinking aria-label="View thinking" data-i18n-aria="chat.view_thinking" aria-pressed="true"><svg class="ic"><use href="#i-spark"/></svg></button>
+              <button class="ctxring" id="ctxcode" data-ctx aria-label="Context used" data-i18n-aria="chat.context_used"><span>0%</span></button>
+              <button class="iconbtn" id="starthead" aria-label="Start project" data-i18n-aria="code.start_project"><svg class="ic"><use href="#i-play"/></svg></button>
+              <button class="iconbtn" data-sheet="sheet-project" aria-label="Project menu" data-i18n-aria="code.proj_menu_aria"><svg class="ic"><use href="#i-more"/></svg></button>
+            </header>
+
+            <div class="segbar">
+              <div class="seg" data-pane-group="code">
+                <button class="on" data-pane-on="pane-chat" data-i18n="code.pane.chat">Chat</button>
+                <button data-pane-on="pane-run" data-i18n="code.pane.run">Run</button>
+                <button data-pane-on="pane-files" data-i18n="code.pane.files">Files</button>
+                <button data-pane-on="pane-browser" data-i18n="code.pane.browser">Browser</button>
+              </div>
+            </div>
+
+            <div class="vbody" id="codeempty" hidden><div class="card empty"><p class="cardline"><svg class="ic sm"><use href="#i-folder"/></svg> <b data-i18n="code.pick_folder">Pick a folder</b></p><p class="muted" data-i18n="code.pick_folder_sub">A code chat works in a folder on the PC.</p><div class="pad"><button class="btn" id="codepick" data-i18n="code.pick_folder">Pick a folder</button></div></div></div>
+            <div class="panes">
+              <div class="pane on" id="pane-chat">
+                <div class="todo" id="codetodo" hidden style="margin:10px 14px 0"><p class="secthead inline" data-i18n="code.todo">TODO</p><ol class="todolist"></ol></div>
+                <div class="vbody msgs">
+                </div>
+
+                <footer class="composer">
+                  <div class="queue hidden"></div>
+                  <div class="inputwrap">
+                    <textarea id="codebox" rows="1" placeholder="Enter to send, Shift+Enter for a new line" data-i18n-ph="chat.box_ph"></textarea>
+                    <div class="chips">
+                      <button class="chip square" data-sheet="sheet-tools" aria-label="More options" data-i18n-aria="common.more_options"><svg class="ic"><use href="#i-plus"/></svg></button>
+                    </div>
+                    <div class="sendrow">
+                      
+                      <button class="stop hidden" data-stop aria-label="Stop" data-i18n-aria="common.stop"><svg class="ic"><use href="#i-stop"/></svg></button>
+                      <button class="mic" data-mic aria-label="Dictate" data-i18n-aria="common.dictate"><svg class="ic"><use href="#i-mic"/></svg></button>
+                      <button class="send" id="codesend" aria-label="Send" data-i18n-aria="common.send"><svg class="ic"><use href="#i-send"/></svg></button>
+                    </div>
+                  </div>
+                </footer>
+              </div>
+
+              <div class="pane" id="pane-run">
+                <div class="vbody">
+                  <div class="runbar">
+                    <button class="btn" id="runbtn"><svg class="ic sm"><use href="#i-play"/></svg> <span data-i18n="code.start_project">Start project</span></button>
+                    <button class="btn ghost" id="runstop" disabled><svg class="ic sm"><use href="#i-stop"/></svg> <span data-i18n="common.stop">Stop</span></button>
+                  </div>
+                  <div class="runlog tall" id="runstream">
+                    </div>
+                  <p class="hintline" data-i18n="code.run_hint">Each finished item is recorded only after a PASS. Progress lives in STATE.md, so a stopped run resumes where it left off.</p>
+                </div>
+              </div>
+
+              <div class="pane" id="pane-files">
+                <div class="vbody">
+                  <div class="card folder-card" id="codefoldercard">
+                    <div>
+                      <b></b>
+                      <small></small>
+                    </div>
+                    <button class="iconbtn sm" aria-label="Add a folder" data-i18n-aria="code.add_folder_aria"><svg class="ic sm"><use href="#i-plus"/></svg></button>
+                  </div>
+                  <div class="list" id="codeextra"></div>
+                  <p class="secthead" data-i18n="code.files_head">FILES</p>
+                  <p class="crumbs" id="codecrumbs"></p>
+                  <div class="list" id="codefiles"></div>
+                  <p class="secthead" data-i18n="code.workflow_head">WORKFLOW RECORDS · read-only to the model</p>
+                  <div class="list" id="coderecords"></div>
+                  <p class="secthead" data-i18n="code.changes_head">CHANGES</p>
+                  <div class="list" id="codechanges"></div>
+                  <div class="card" id="termcard">
+                    <p class="secthead inline" id="termhead" data-i18n="code.terminal_head">TERMINAL · PowerShell</p>
+                    <div class="term">
+                      <pre id="termtext"></pre>
+                      <p class="termin"><span class="cwd" id="termcwd"></span><input id="terminput" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" aria-label="Terminal input" data-i18n-aria="code.terminal_input_aria"></p>
+                    </div>
+                    <div class="chips wrap keys" id="termkeys"></div>
+                    <p class="muted" id="termnote" data-i18n="code.terminal_idle">No terminal is running on the PC.</p>
+                    <div class="pad"><button class="btn ghost tight" id="termnew" data-i18n="code.terminal_start">Start</button></div>
+                  </div>
+
+                  <div class="card">
+                    <p class="cardline"><svg class="ic sm"><use href="#i-terminal"/></svg> <b data-i18n="code.run_logs">Run logs</b></p>
+                    <p class="muted" data-i18n="code.run_logs_sub">The last run's transcript, kept on the PC.</p>
+                    <div class="pad"><button class="btn ghost tight" id="coderunlog" data-i18n="code.show_run_log">Show the run log</button></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pane" id="pane-browser">
+                <div class="vbody nopad">
+                  <div class="browsertabs" id="btabs"></div>
+                  <div class="browserbar">
+                    <button class="iconbtn sm" id="bback" aria-label="Back" data-i18n-aria="nav.back"><svg class="ic sm"><use href="#i-back"/></svg></button>
+                    <button class="iconbtn sm fwd" id="bfwd" aria-label="Forward" data-i18n-aria="nav.forward"><svg class="ic sm"><use href="#i-back"/></svg></button>
+                    <input class="url" id="burl" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" inputmode="url" aria-label="Address" data-i18n-aria="browser.address_aria">
+                    <button class="iconbtn sm" id="breload" aria-label="Reload" data-i18n-aria="nav.reload"><svg class="ic sm"><use href="#i-globe"/></svg></button>
+                  </div>
+                  <div class="page live" id="bpage">
+                    <img id="bshot" alt="The shown tab" hidden>
+                    <p class="muted" id="bnone" data-i18n="browser.none">No page to show yet.</p>
+                    <span class="clickring" hidden aria-hidden="true"></span>
+                  </div>
+                  <div class="pad">
+                    <div class="keyrow"><input id="btype" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type into the page" data-i18n-ph="browser.type_ph" aria-label="Type into the page" data-i18n-aria="browser.type_ph"><button class="btn ghost tight" id="btypesend" data-i18n="browser.type_btn">Type</button></div>
+                    <div class="chips wrap keys" id="bkeys"></div>
+                    <div class="rowline">
+                      <div><b data-i18n="browser.follow">Follow the model</b><small data-i18n="browser.follow_sub">Each search and page the model reads opens here as it reads it.</small></div>
+                      <button class="switch" id="bfollow" data-switch aria-label="Follow the model" data-i18n-aria="browser.follow"></button>
+                    </div>
+                    <div class="rowline">
+                      <div><b data-i18n="browser.input">Let the model use mouse and keyboard</b><small data-i18n="browser.input_sub">Its own pointer and keys; yours stay free.</small></div>
+                      <button class="switch" id="binput" data-switch aria-label="Let the model use mouse and keyboard" data-i18n-aria="browser.input"></button>
+                    </div>
+                    <p class="hintline" data-i18n="browser.hint">Taps, typing and keys go to the PC's browser as your own input.</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================= IMAGES ============================= -->
+          <section class="view spage" id="view-images">
+            <header class="vhead">
+              <button class="iconbtn" data-drawer aria-label="Conversations" data-i18n-aria="nav.conversations"><svg class="ic"><use href="#i-menu"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="nav.images">Images</h2><p class="vsub" data-pc-subtitle></p></div>
+            </header>
+            <div class="vbody">
+              <form id="imgform" class="card" autocomplete="off">
+                <label class="field"><span data-i18n="images.prompt">Prompt</span><textarea name="prompt" rows="3" placeholder="What to draw" data-i18n-ph="images.prompt_ph"></textarea></label>
+                <label class="field" data-neg><span data-i18n="images.negative">Negative prompt</span><textarea name="negative" rows="2" placeholder="What to leave out" data-i18n-ph="images.negative_ph"></textarea></label>
+                <div class="fields">
+                  <label class="span"><span data-i18n="images.model">Model</span><select name="model"></select></label>
+                  <p class="muted span" id="imgnomodels" hidden data-i18n="images.no_models">No image models on this PC yet: get one in Model Hub on the PC.</p>
+                  <label><span data-i18n="images.aspect">Aspect ratio</span><span class="imgsize"><select name="aspect"></select><button type="button" class="iconbtn sm" id="imgswap" aria-label="Swap portrait and landscape" data-i18n-aria="tools.swap_aria">↑↓</button></span></label>
+                  <label><span data-i18n="images.count">Images</span><select name="count"></select></label>
+                  <label data-local><span data-i18n="images.width">Width</span><input name="width" inputmode="numeric" list="imgsizes" autocomplete="off"></label>
+                  <label data-local><span data-i18n="images.height">Height</span><span class="imgsize"><input name="height" inputmode="numeric" list="imgsizes" autocomplete="off"><button type="button" class="iconbtn sm imglock" id="imglock" aria-label="Unlock the aspect ratio" data-i18n-aria="images.unlock_aria"><svg class="ic sm"><use href="#i-lock"/></svg></button></span></label>
+                  <label data-local><span data-i18n="images.steps">Steps</span><input name="steps" inputmode="numeric"></label>
+                  <label data-local><span data-i18n="images.guidance">Guidance</span><input name="cfg" inputmode="decimal"></label>
+                  <div class="rowline span" data-lora><div><b data-i18n="images.turbo">Turbo LoRA</b><small data-i18n="images.turbo_sub">A few steps at guidance 1. Off: the model's own steps, guidance and negative prompt (slower).</small></div><button type="button" class="switch" id="imgturbo" aria-label="Turbo LoRA"></button></div>
+                  <label class="span" data-strength><span data-i18n="images.strength">Strength</span> <span class="pill" id="imgstrengthval"></span><input class="slider" type="range" name="loraStrength" min="0.1" max="1.5" step="0.05" aria-label="Turbo LoRA strength" data-i18n-aria="images.strength_aria"></label>
+                  <label class="span" data-local><span data-i18n="images.seed">Seed</span><input name="seed" inputmode="numeric" placeholder="Empty: random" data-i18n-ph="images.seed_ph"></label>
+                </div>
+                <details class="sysprompt">
+                  <summary><span class="secthead inline" data-i18n="images.advanced">Advanced</span></summary>
+                  <div class="rowline"><div><b data-i18n="images.low_vram">Low VRAM</b><small data-i18n="images.low_vram_sub">One model on the GPU at a time. Slower to load; needed when the models together are bigger than the GPU.</small></div><button type="button" class="switch" id="imglowvram" aria-label="Low VRAM" data-i18n-aria="images.low_vram"></button></div>
+                </details>
+                <button class="btn imggo" type="submit"><svg class="ic sm"><use href="#i-image"/></svg> <span data-i18n="images.generate">Generate</span></button>
+                <div class="imgqrow"><button type="button" class="chip" id="imgqueued" hidden></button><button type="button" class="chip" id="imgcancel" hidden data-i18n="common.cancel">Cancel</button></div>
+                <div id="imgqueue" hidden><div class="imgqlist"></div></div>
+              </form>
+              <div class="pcard imgstage" id="imgstage" hidden><div class="pcard-dots"><i class="pcard-glow a"></i><i class="pcard-glow b"></i></div><img class="pcard-img" alt="" hidden><span class="pcard-status"><span data-i18n="images.making">Making a picture</span><i class="pcard-ell">...</i></span><span class="pcard-step"></span><span class="pcard-pct" hidden></span></div>
+              <p class="secthead" data-i18n="images.gallery">Gallery</p>
+              <p class="muted" id="imgempty" hidden data-i18n="images.empty">No pictures yet.</p>
+              <div class="imggrid" id="imggallery"></div>
+            </div>
+            <div class="imgviewer" id="imgviewer" hidden>
+              <img alt="">
+              <div class="imgviewer-bar">
+                <button class="btn ghost tight" data-viewer-close data-i18n="common.close">Close</button>
+                <button class="btn ghost tight" data-viewer-use data-i18n="images.use_settings">Use these settings</button>
+                <button class="btn ghost tight" data-viewer-delete><svg class="ic sm"><use href="#i-trash"/></svg> <span data-i18n="common.delete">Delete</span></button>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================= SKILLS ============================= -->
+          <section class="view spage" id="view-skills">
+            <header class="vhead">
+              <button class="iconbtn" data-drawer aria-label="Conversations" data-i18n-aria="nav.conversations"><svg class="ic"><use href="#i-menu"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="nav.skills">Skills</h2><p class="vsub" data-pc-subtitle></p></div>
+              <button class="iconbtn" data-sheet="sheet-newskill" aria-label="New skill" data-i18n-aria="skills.new_aria"><svg class="ic"><use href="#i-plus"/></svg></button>
+            </header>
+            <div class="vbody">
+              <div id="skillgroups"></div>
+              <p class="hintline" data-i18n="skills.hint">A skill that is on goes with every message; /name in a message sends one that is off.</p>
+            </div>
+          </section>
+
+          <!-- ============================= SETTINGS ============================= -->
+          <section class="view spage" id="view-settings">
+            <header class="vhead">
+              <button class="iconbtn" data-drawer aria-label="Conversations" data-i18n-aria="nav.conversations"><svg class="ic"><use href="#i-menu"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="nav.settings">Settings</h2><p class="vsub" data-pc-subtitle></p></div>
+            </header>
+            <div class="vbody">
+              <div class="list">
+                <button class="navrow" data-open="view-general"><span class="item-ic"><svg class="ic"><use href="#i-gear"/></svg></span><span class="item-text"><b data-i18n="set.general">General</b><small data-i18n="set.general_sub">Startup · notifications · links · computer use</small></span><svg class="ic sm chev"><use href="#i-chevron"/></svg></button>
+                <button class="navrow" data-open="view-appearance"><span class="item-ic"><svg class="ic"><use href="#i-image"/></svg></span><span class="item-text"><b data-i18n="set.appearance">Appearance</b><small data-i18n="set.appearance_sub">Theme · accent · conversation</small></span><svg class="ic sm chev"><use href="#i-chevron"/></svg></button>
+                <button class="navrow" data-open="view-models"><span class="item-ic"><svg class="ic"><use href="#i-orb"/></svg></span><span class="item-text"><b data-i18n="set.models">Models</b><small data-i18n="set.models_sub">Loading · sharing with your other PCs</small></span><svg class="ic sm chev"><use href="#i-chevron"/></svg></button>
+                <button class="navrow" data-open="view-agents"><span class="item-ic"><svg class="ic"><use href="#i-user"/></svg></span><span class="item-text"><b data-i18n="set.agents">Agents</b><small data-i18n="set.agents_sub">Workflow · code engine · command sandbox</small></span><svg class="ic sm chev"><use href="#i-chevron"/></svg></button>
+                <button class="navrow" data-open="view-plugins"><span class="item-ic"><svg class="ic"><use href="#i-spark"/></svg></span><span class="item-text"><b data-i18n="set.plugins">Plugins</b><small data-i18n="set.plugins_sub">Ponytail</small></span><svg class="ic sm chev"><use href="#i-chevron"/></svg></button>
+                <button class="navrow" data-open="view-voice"><span class="item-ic"><svg class="ic"><use href="#i-mic"/></svg></span><span class="item-text"><b data-i18n="set.voice">Voice</b><small data-i18n="set.voice_sub">Replies read aloud · voice · speed</small></span><svg class="ic sm chev"><use href="#i-chevron"/></svg></button>
+                <button class="navrow" data-open="view-about"><span class="item-ic"><svg class="ic"><use href="#i-phone"/></svg></span><span class="item-text"><b data-i18n="set.about">About</b><small id="setabout" data-i18n="set.about_default">Version · this PC</small></span><svg class="ic sm chev"><use href="#i-chevron"/></svg></button>
+              </div>
+              <p class="hintline" data-i18n="set.hint">Downloads, folders, sandbox setup and sharing codes stay on the desktop app.</p>
+            </div>
+          </section>
+
+          <!-- ============================= GENERAL ============================= -->
+          <section class="view spage" id="view-general">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="set.general">General</h2></div>
+            </header>
+            <div class="vbody">
+            </div>
+          </section>
+
+          <!-- ============================= APPEARANCE ============================= -->
+          <section class="view spage" id="view-appearance">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="set.appearance">Appearance</h2></div>
+            </header>
+            <div class="vbody">
+            </div>
+          </section>
+
+          <!-- ============================= MODELS ============================= -->
+          <section class="view spage" id="view-models">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="set.models">Models</h2><p class="vsub" data-pc-subtitle></p></div>
+            </header>
+
+            <div class="vbody">
+            </div>
+          </section>
+
+          <!-- ============================= AGENTS ============================= -->
+          <section class="view spage" id="view-agents">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="set.agents">Agents</h2></div>
+            </header>
+            <div class="vbody">
+              <div data-rows></div>
+              <div id="workerlist"></div>
+            </div>
+          </section>
+
+          <!-- ============================= WORKER OPTIONS ============================= -->
+          <section class="view spage" id="view-agent">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle"></h2><p class="vsub" data-i18n="agents.options_sub">Worker options</p></div>
+              <button class="iconbtn" id="agentpresets" data-sheet="sheet-mdlpresets" aria-label="Presets" data-i18n-aria="common.presets"><svg class="ic"><use href="#i-layers"/></svg></button>
+              <button class="iconbtn" id="agentmore" data-sheet="sheet-workermenu" aria-label="More" data-i18n-aria="common.more" hidden><svg class="ic"><use href="#i-more"/></svg></button>
+            </header>
+            <div class="vbody">
+            </div>
+          </section>
+
+          <!-- ============================= PLUGINS ============================= -->
+          <section class="view spage" id="view-plugins">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="set.plugins">Plugins</h2></div>
+            </header>
+            <div class="vbody">
+            </div>
+          </section>
+
+          <!-- ============================= REMOTE API ============================= -->
+          <section class="view spage" id="view-remoteapi">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="ra.title">Remote API</h2><p class="vsub" data-i18n="ra.sub">Run a worker on a service</p></div>
+            </header>
+            <div class="vbody">
+              <p class="secthead" data-i18n="ra.service">SERVICE</p>
+              <div class="chips wrap" id="rasvc"></div>
+              <p class="hintline tight" id="rakey"></p>
+              <label class="field" id="raurlrow" hidden><span data-i18n="ra.base_url">Base URL</span><input id="raurl" placeholder="https://host/v1" spellcheck="false" autocapitalize="off"></label>
+              <label class="field"><span data-i18n="ra.model_id">Model id</span><input id="ramodel" spellcheck="false" autocapitalize="off"></label>
+              <div class="pad"><button class="btn ghost" id="raload" data-i18n="ra.load_models">Load models</button></div>
+              <p class="hintline danger" id="ramdlnote" hidden></p>
+              <div id="ramodels" hidden>
+                <label class="field"><span data-i18n="nav.search">Search</span><input id="rasearch" type="search" placeholder="Name or id" data-i18n-ph="ra.search_ph" spellcheck="false" autocapitalize="off"></label>
+                <div id="ramdllist"></div>
+              </div>
+
+              <div id="raprov" hidden>
+                <p class="secthead" data-i18n="ra.providers_head">PROVIDERS · input / output per 1M</p>
+                <div class="providers" id="raprovlist"></div>
+                <p class="hintline" id="raorder"></p>
+              </div>
+
+              <div id="raprice" hidden>
+                <p class="secthead" data-i18n="ra.price_head">PRICE CONTROLS · OpenRouter only</p>
+                <div class="rowline"><div><b data-i18n="ra.cheapest">Cheapest first</b><small data-i18n="ra.sort_price">sort: price</small></div><button class="switch" data-switch id="rasort" aria-label="Cheapest first" data-i18n-aria="ra.cheapest"></button></div>
+                <div class="fields two">
+                  <label><span data-i18n="ra.max_in">Max in $/M</span><input id="ramaxin" placeholder="none" data-i18n-ph="common.none" inputmode="decimal"></label>
+                  <label><span data-i18n="ra.max_out">Max out $/M</span><input id="ramaxout" placeholder="none" data-i18n-ph="common.none" inputmode="decimal"></label>
+                </div>
+                <div class="rowline"><div><b data-i18n="ra.use_floor">Use :floor</b><small id="rafloornote" data-i18n="ra.floor_default">Saves the model id with the suffix</small></div><button class="switch" id="rafloor" aria-label="Use floor" data-i18n-aria="ra.floor_aria"></button></div>
+                <p class="hintline" data-i18n="ra.price_hint">Cheapest first and :floor apply only when no provider is ticked; the max prices always apply.</p>
+              </div>
+              <p class="hintline danger" id="raerror" hidden></p>
+              <div class="pad"><button class="btn" id="raapply" data-i18n="common.apply">Apply</button></div>
+              <p class="hintline" data-i18n="ra.keys_hint">API keys are added, renamed and removed on the PC.</p>
+            </div>
+          </section>
+
+          <!-- ============================= USAGE ============================= -->
+          <section class="view spage" id="view-usage">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="usage.title">Usage &amp; tokens</h2></div>
+            </header>
+            <div class="vbody">
+            </div>
+          </section>
+
+          <!-- ============================= ABOUT ============================= -->
+          <section class="view spage" id="view-voice">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="voice.title">Voice</h2></div>
+            </header>
+            <div class="vbody">
+            </div>
+          </section>
+
+          <section class="view spage" id="view-about">
+            <header class="vhead">
+              <button class="iconbtn" data-back aria-label="Back" data-i18n-aria="nav.back"><svg class="ic"><use href="#i-back"/></svg></button>
+              <div class="vhead-main"><h2 class="vtitle" data-i18n="set.about">About</h2></div>
+            </header>
+            <div class="vbody">
+              <div class="card">
+                <div class="about-head"><span class="deck-mark"><svg class="ic"><use href="#i-orb"/></svg></span><div><b>Agent Orchestrator</b><small id="aboutver"></small></div></div>
+                <p class="muted" data-i18n="set.about_tagline">A harness for your local AI setup: a team of local models that builds software with you, one reviewed step at a time.</p>
+              </div>
+              <div class="list" data-rows></div>
+              <p class="hintline" data-i18n="set.about_footer">Fonts: Inter, Newsreader, JetBrains Mono (SIL OFL). No telemetry, no account, no auto-update.</p>
+            </div>
+          </section>
+
+        </div><!-- /views -->
+
+        <div class="ctxpop" id="ctxpop" hidden>
+          <div class="ctxpop-head">
+            <b data-i18n="ctx.title">Main Context</b>
+            <span class="ctxpop-pct"><i class="ctxring mini" id="ctxpopring"><span>0%</span></i></span>
+          </div>
+          <div class="ctxpop-used"><span id="ctxpopused"></span><span id="ctxpoppct2"></span></div>
+          <div class="ctxbar" aria-hidden="true"></div>
+          <ul class="ctxrows"></ul>
+        </div>
+
+        <nav class="tabbar" id="tabbar">
+          <button class="tab on" data-open="view-chats"><svg class="ic"><use href="#i-chat"/></svg><span data-i18n="nav.chats">Chats</span></button>
+          <button class="tab" data-open="view-code"><svg class="ic"><use href="#i-code"/></svg><span data-i18n="nav.code">Code</span></button>
+          <button class="tab" data-open="view-images"><svg class="ic"><use href="#i-image"/></svg><span data-i18n="nav.images">Images</span></button>
+          <button class="tab" data-open="view-skills"><svg class="ic"><use href="#i-spark"/></svg><span data-i18n="nav.skills">Skills</span></button>
+          <button class="tab" data-open="view-settings"><svg class="ic"><use href="#i-gear"/></svg><span data-i18n="nav.settings">Settings</span></button>
+        </nav>
+      </div><!-- /app -->
+
+      <!-- drawer -->
+      <div class="drawer" id="drawer" aria-hidden="true">
+        <div class="drawer-top">
+          <span class="avatar" id="meAvatar">·</span>
+          <div><b id="meName">Tailscale</b><small id="meTailnet"></small></div>
+          <button class="iconbtn sm" data-open="view-settings" aria-label="Settings" data-i18n-aria="nav.settings"><svg class="ic sm"><use href="#i-gear"/></svg></button>
+        </div>
+        <div class="drawer-body">
+          <button class="drawer-item" data-newchat><svg class="ic sm"><use href="#i-plus"/></svg> <span data-i18n="nav.new_chat">New chat</span></button>
+          <p class="secthead" data-i18n="drawer.pcs">PCS</p>
+          <div id="pcList"></div>
+        </div>
+        <div class="drawer-foot">
+          <button class="drawer-item" data-open="view-settings"><svg class="ic sm"><use href="#i-gear"/></svg> <span data-i18n="nav.settings">Settings</span></button>
+        </div>
+      </div>
+      <div class="scrim" id="scrim"></div>
+
+      <!-- sheets -->
+      <div class="sheet" id="sheet-tools" role="dialog" aria-label="Tools and options" data-i18n-aria="tools.aria">
+        <div class="grab"></div>
+        <p class="secthead inline" data-i18n="tools.attach">ATTACH</p>
+        <div class="chips wrap">
+          <button class="chip" id="photobtn"><svg class="ic sm"><use href="#i-clip"/></svg> <span data-i18n="tools.photos">Photos</span></button>
+        </div>
+        <p class="secthead" data-i18n="tools.extras">EXTRAS</p>
+        <div class="rowline"><div><b data-i18n="tools.web_search">Web search</b><small>web_search · fetch_page</small></div><button class="switch" data-opt="search" aria-label="Web search" data-i18n-aria="tools.web_search"></button></div>
+        <div class="rowline"><div><b data-i18n="tools.tools">Tools</b><small>calculator · current_time · fetch_page</small></div><button class="switch" data-opt="tools" aria-label="Tools" data-i18n-aria="tools.tools"></button></div>
+        <div class="rowline"><div><b data-i18n="chat.vision">Vision</b><small data-i18n="tools.vision_sub">Send photos to the model</small></div><button class="switch" data-opt="vision" aria-label="Vision" data-i18n-aria="chat.vision"></button></div>
+        <p class="secthead" data-i18n="tools.image_gen">IMAGE GEN</p>
+        <div class="fields">
+          <label class="span"><span data-i18n="tools.model">Model</span><select id="imgmodel"></select></label>
+          <label><span data-i18n="tools.aspect">Aspect</span><span class="imgsize"><select id="imgaspect"></select><button type="button" class="iconbtn sm" id="cimgswap" aria-label="Swap portrait and landscape" data-i18n-aria="tools.swap_aria">↑↓</button></span></label>
+          <label><span data-i18n="tools.steps">Steps</span><input id="imgsteps" type="number" inputmode="numeric" min="0" max="100" placeholder="Model's own" data-i18n-ph="tools.steps_ph"></label>
+          <label><span data-i18n="tools.width">Width</span><input id="imgwidth" inputmode="numeric" list="imgsizes" autocomplete="off"></label>
+          <label><span data-i18n="tools.height">Height</span><input id="imgheight" inputmode="numeric" list="imgsizes" autocomplete="off"></label>
+        </div>
+        <div class="chips"><button class="chip" id="cimglock"><svg class="ic sm"><use href="#i-lock"/></svg> <span data-i18n="tools.lock_ratio">Lock to the ratio</span></button><small class="muted" id="imgsize"></small></div>
+        <p class="secthead" data-i18n="tools.effort">EFFORT</p>
+        <div class="seg wide" id="effortseg"></div>
+        <p class="secthead" data-i18n="tools.send_to">SEND TO</p>
+        <div class="chips" id="workerchips"></div>
+        <p class="secthead" data-i18n="tools.skills_turn">SKILLS FOR THIS TURN</p>
+        <div class="chips wrap" id="skillchips"></div>
+      </div>
+
+      <div class="sheet" id="sheet-chatmenu" role="dialog" aria-label="Chat menu" data-i18n-aria="chat.menu_aria">
+        <div class="grab"></div>
+        <button class="drawer-item" id="chatrename"><svg class="ic sm"><use href="#i-pencil"/></svg> <span data-i18n="common.rename">Rename</span></button>
+        <button class="drawer-item" id="chatmove"><svg class="ic sm"><use href="#i-folder"/></svg> <span data-i18n="chat.menu.move">Move to a project</span></button>
+        <button class="drawer-item" id="chatarchive"><svg class="ic sm"><use href="#i-archive"/></svg> <span data-i18n="chat.menu.archive">Archive</span></button>
+        <button class="drawer-item" id="chatcopy"><svg class="ic sm"><use href="#i-copy"/></svg> <span data-i18n="chat.menu.copy_reply">Copy reply</span></button>
+        <button class="drawer-item danger" id="chatdelete"><svg class="ic sm"><use href="#i-trash"/></svg> <span data-i18n="common.delete">Delete</span></button>
+      </div>
+
+      <form class="sheet" id="sheet-name" role="dialog" aria-label="Name" data-i18n-aria="chats.name_sheet_aria" autocomplete="off">
+        <div class="grab"></div>
+        <p class="secthead inline"></p>
+        <label class="field"><span data-i18n="chats.name_label">Name</span><input maxlength="200"></label>
+        <button class="btn" type="submit" data-i18n="common.save">Save</button>
+      </form>
+
+      <div class="sheet" id="sheet-move" role="dialog" aria-label="Move to a project" data-i18n-aria="chat.menu.move">
+        <div class="grab"></div>
+        <p class="secthead inline" data-i18n="chat.move_sheet_title">MOVE TO A PROJECT</p>
+        <div id="moveList"></div>
+      </div>
+
+      <div class="sheet" id="sheet-projmenu" role="dialog" aria-label="Project" data-i18n-aria="chats.proj_menu_aria">
+        <div class="grab"></div>
+        <p class="secthead inline"></p>
+        <button class="drawer-item" id="projrename"><svg class="ic sm"><use href="#i-pencil"/></svg> <span data-i18n="common.rename">Rename</span></button>
+        <button class="drawer-item danger" id="projdelete"><svg class="ic sm"><use href="#i-trash"/></svg> <span data-i18n="chats.proj_delete">Delete project</span></button>
+      </div>
+
+      <div class="sheet" id="sheet-skill" role="dialog" aria-label="Skill">
+        <div class="grab"></div>
+        <p class="secthead inline"></p>
+        <p class="hintline" id="skillnote"></p>
+        <label class="field"><span>SKILL.md</span><textarea id="skilltext" rows="14" spellcheck="false"></textarea></label>
+        <button class="btn" id="skillsave" data-i18n="common.save">Save</button>
+      </div>
+
+      <form class="sheet" id="sheet-newskill" role="dialog" aria-label="New skill" data-i18n-aria="skills.new_aria" autocomplete="off">
+        <div class="grab"></div>
+        <p class="secthead inline" data-i18n="skills.new_head">NEW SKILL</p>
+        <label class="field"><span data-i18n="chats.name_label">Name</span><input name="name" placeholder="my-skill"></label>
+        <label class="field"><span data-i18n="skills.desc_label">Description</span><input name="description" placeholder="When the model should use it" data-i18n-ph="skills.desc_ph"></label>
+        <button class="btn" type="submit" data-i18n="common.create">Create</button>
+      </form>
+
+      <div class="sheet" id="sheet-confirm" role="dialog" aria-label="Confirm" data-i18n-aria="chats.confirm_aria">
+        <div class="grab"></div>
+        <p class="confirm-title"></p>
+        <p class="hintline confirm-text"></p>
+        <button class="drawer-item danger" id="confirmyes"><svg class="ic sm"><use href="#i-trash"/></svg> <span data-i18n="common.delete">Delete</span></button>
+        <button class="drawer-item" data-close data-i18n="common.cancel">Cancel</button>
+      </div>
+
+      <div class="sheet" id="sheet-project" role="dialog" aria-label="Project menu" data-i18n-aria="code.proj_menu_aria">
+        <div class="grab"></div>
+        <p class="secthead inline"></p>
+        <button class="drawer-item" id="pmdtemplate"><svg class="ic sm"><use href="#i-file"/></svg> <span data-i18n="code.pmd_from_tpl">PROJECT.md from the template</span></button>
+        <button class="drawer-item" id="pmdedit"><svg class="ic sm"><use href="#i-pencil"/></svg> <span data-i18n="code.pmd_edit">Edit PROJECT.md</span></button>
+        <button class="drawer-item" id="pfolders"><svg class="ic sm"><use href="#i-folder"/></svg> <span data-i18n="code.pmd_folders">Folders…</span></button>
+        <div class="rowline"><div><b data-i18n="code.once_title">Stop after the first finished item</b><small>--once</small></div><button class="switch" id="onceswitch" data-switch aria-label="Stop after the first finished item" data-i18n-aria="code.once_title"></button></div>
+      </div>
+
+      <div class="sheet" id="sheet-projectmd" role="dialog" aria-label="Edit PROJECT.md" data-i18n-aria="code.pmd_edit">
+        <div class="grab"></div>
+        <p class="secthead inline">PROJECT.MD</p>
+        <label class="field"><span>PROJECT.md</span><textarea id="pmdtext" rows="14" spellcheck="false"></textarea></label>
+        <button class="btn" id="pmdsave" data-i18n="common.save">Save</button>
+      </div>
+
+      <div class="sheet" id="sheet-codefolders" role="dialog" aria-label="Folders" data-i18n-aria="code.pmd_folders">
+        <div class="grab"></div>
+        <p class="secthead inline" data-i18n="code.extra_folders">EXTRA FOLDERS</p>
+        <div id="extralist"></div>
+        <button class="drawer-item" id="extraadd"><svg class="ic sm"><use href="#i-plus"/></svg> <span data-i18n="code.add_folder">Add a folder</span></button>
+      </div>
+
+      <div class="sheet" id="sheet-dirs" role="dialog" aria-label="Pick a folder" data-i18n-aria="code.pick_folder">
+        <div class="grab"></div>
+        <p class="secthead inline"></p>
+        <p class="secthead" data-i18n="code.recent_folders">RECENT FOLDERS</p>
+        <div class="list" id="dirrecent"></div>
+        <p class="secthead" id="dirpath" data-i18n="code.this_pc">This PC</p>
+        <div class="list" id="dirlist"></div>
+        <button class="btn" id="dirpick" hidden data-i18n="code.use_folder">Use this folder</button>
+      </div>
+
+      <div class="sheet" id="sheet-codeview" role="dialog" aria-label="File" data-i18n-aria="code.file_aria">
+        <div class="grab"></div>
+        <p class="secthead inline"></p>
+        <div id="codeviewbody"></div>
+      </div>
+
+      <div class="sheet" id="sheet-models" role="dialog" aria-label="Installed models" data-i18n-aria="agents.installed_models">
+        <div class="grab"></div>
+        <p class="secthead inline" data-i18n="agents.installed_models">INSTALLED MODELS</p>
+        <button class="drawer-item" data-sheet="sheet-favs"><svg class="ic sm"><use href="#i-spark"/></svg> <span data-i18n="agents.favorite_models">Favorite models</span></button>
+        <div id="mdlList"></div>
+        <p class="hintline" data-i18n="agents.installed_hint">Star a model to list it under Favorite models. Sizes are the GGUF file plus the compute buffer.</p>
+      </div>
+
+      <div class="sheet" id="sheet-favs" role="dialog" aria-label="Favorite models" data-i18n-aria="agents.favorite_models">
+        <div class="grab"></div>
+        <p class="secthead inline" data-i18n="agents.favorite_models_head">FAVORITE MODELS</p>
+        <div id="mdlFavList"></div>
+      </div>
+
+      <div class="sheet" id="sheet-mdlpresets" role="dialog" aria-label="Model presets" data-i18n-aria="agents.presets_head">
+        <div class="grab"></div>
+        <p class="secthead inline" data-i18n="agents.presets_head">MODEL PRESETS</p>
+        <div id="presetList"></div>
+        <button class="drawer-item" id="presetsave"><svg class="ic sm"><use href="#i-plus"/></svg> <span data-i18n="agents.presets_save_as">Save as…</span></button>
+        <p class="hintline" data-i18n="agents.presets_hint">Tap a preset to fill the form; Save keeps it. Hold one to delete it.</p>
+      </div>
+
+      <div class="sheet" id="sheet-primary" role="dialog" aria-label="Primary PC models" data-i18n-aria="agents.primary_models_default">
+        <div class="grab"></div>
+        <p class="secthead inline" data-i18n="agents.primary_models_default">MODELS ON THE PRIMARY PC</p>
+        <div id="primList"></div>
+      </div>
+
+      <div class="sheet" id="sheet-workermenu" role="dialog" aria-label="Worker" data-i18n-aria="agents.worker_aria">
+        <div class="grab"></div>
+        <button class="drawer-item danger" id="workerremove"><svg class="ic sm"><use href="#i-trash"/></svg> <span data-i18n="agents.remove_worker">Remove worker</span></button>
+      </div>
+
+      <div class="sheet" id="sheet-search" role="dialog" aria-label="Search conversations" data-i18n-aria="chats.search_aria">
+        <div class="grab"></div>
+        <label class="field"><span data-i18n="chats.search_label">Search</span><input placeholder="Conversations, projects, folders" data-i18n-ph="chats.search_ph"></label>
+        <div id="searchResults"></div>
+      </div>
+
+      <div class="toast" id="toast" role="status"></div>
+</div><!-- /shell -->
+
+<!-- templates the renderers clone (text goes in with textContent) -->
+<template id="tpl-project">
+                <div class="item">
+                  <button class="item-main">
+                    <span class="item-ic"><svg class="ic"><use href="#i-folder"/></svg></span>
+                    <span class="item-text"><b></b><small></small></span>
+                  </button>
+                  <button class="iconbtn sm" aria-label="New chat in project" data-i18n-aria="chats.new_in_project" data-newchat><svg class="ic"><use href="#i-plus"/></svg></button>
+                </div>
+</template>
+<template id="tpl-project-chat">
+                <div class="item indent" data-kind="chat">
+                  <button class="item-main">
+                    <span class="item-ic"><svg class="ic"><use href="#i-chat"/></svg></span>
+                    <span class="item-text"><b></b><small></small></span>
+                  </button>
+                </div>
+</template>
+<template id="tpl-chat">
+                <div class="item" data-kind="chat">
+                  <button class="item-main">
+                    <span class="item-ic"><svg class="ic"><use href="#i-chat"/></svg></span>
+                    <span class="item-text"><b></b><small></small></span>
+                  </button>
+                </div>
+</template>
+<template id="tpl-pc">
+<button class="drawer-item pc"><svg class="ic sm"><use href="#i-terminal"/></svg> <span class="pc-name"></span><svg class="ic sm pc-self" hidden><use href="#i-check"/></svg><span class="dot off"></span></button>
+</template>
+<template id="tpl-msg-user">
+              <div class="msg right">
+                <div class="bubble"></div>
+                <p class="stamp"><span class="when"></span> <button class="ghosttiny" data-copy data-i18n="common.copy">copy</button></p>
+              </div>
+</template>
+<template id="tpl-msg-reply">
+              <div class="msg">
+                <p class="who"></p>
+                <div class="md"></div>
+                <p class="stamp"><span class="when"></span> <button class="ghosttiny" data-copy data-i18n="common.copy">copy</button></p>
+              </div>
+</template>
+<template id="tpl-thinking">
+              <details class="fold">
+                <summary><span class="fold-tag" data-i18n="chat.thinking_tag">THINKING</span><span class="fold-text"></span></summary>
+                <div class="fold-body md"></div>
+              </details>
+</template>
+<template id="tpl-tool">
+              <details class="fold toolrow">
+                <summary><span class="tool-tag" data-i18n="chat.tool_tag">TOOL</span><span class="tool-name"></span><code></code><span class="tool-ok"><svg class="ic sm"><use href="#i-check"/></svg></span></summary>
+                <pre class="fold-body tool-out"></pre>
+              </details>
+</template>
+<template id="tpl-delegate">
+              <div class="delegate">
+                <div class="delegate-head">
+                  <span class="who"></span>
+                </div>
+                <p></p>
+              </div>
+</template>
+<template id="tpl-approval">
+              <div class="approval">
+                <div class="approval-head"><svg class="ic sm"><use href="#i-shield"/></svg> <span class="approval-title"></span></div>
+                <p></p>
+                <div class="approval-actions"></div>
+              </div>
+</template>
+<template id="tpl-sysline">
+              <p class="sysline"></p>
+</template>
+
+<!-- icon sprite -->
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-orb" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M3.5 12h17"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h11"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 4H4v12h4v4l5-4h7z"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3.6v2.2M12 18.2v2.2M3.6 12h2.2M18.2 12h2.2M6 6l1.6 1.6M16.4 16.4L18 18M18 6l-1.6 1.6M7.6 16.4L6 18"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7h6l2 2.5h10V19H3z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0013 0M12 18v2.5"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path d="M9 12.5l5.5-5.5a3 3 0 014.2 4.2l-8 8a5 5 0 01-7-7l7.5-7.5"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 6.5 12 6.5 21.5 12 21.5 12 18 17.5 12 17.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c3 3.4 3 13.6 0 17M12 3.5c-3 3.4-3 13.6 0 17"/></symbol>
+  <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14 5.5a4 4 0 105 5l-8 8-3.5-3.5z"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 4l8 4-8 4-8-4z"/><path d="M4 13l8 4 8-4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M5 17l5-5 4 4 2-2 3 3"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 17a8 8 0 1116 0"/><path d="M12 13l4-3"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 19c1.5-3.4 4-5 7-5s5.5 1.6 7 5"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7 10l2.5 2.5L7 15M12.5 15h4"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3.5h7l5 5v12H6z"/><path d="M13 3.5v5h5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 6.5V5a1.5 1.5 0 00-1.5-1.5H5.5A1.5 1.5 0 004 5v8a1.5 1.5 0 001.5 1.5H7"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5l7 2.5v6c0 4-3 7-7 8.5-4-1.5-7-4.5-7-8.5V6z"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2.5"/><path d="M8.5 10V8a3.5 3.5 0 017 0v2"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="8" r="3.5"/><path d="M10.5 10.5L20 20M17 17l2-2M14.5 14.5l2-2"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18.5h2"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20l1-5L16 4l3.5 3.5L9 18z"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="4" rx="1.5"/><path d="M5 8.5V19h14V8.5M10 12.5h4"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V5h6v2M6.5 7l1 12h9l1-12"/></symbol>
+</svg>
+
+  <datalist id="imgsizes"><option value="512"><option value="576"><option value="640"><option value="704"><option value="768"><option value="832"><option value="896"><option value="960"><option value="1024"><option value="1152"><option value="1280"><option value="1344"><option value="1536"><option value="1792"><option value="2048"></datalist>
+</body>
+</html>

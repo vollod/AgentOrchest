@@ -1,0 +1,148 @@
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+
+namespace AgentOrchestrator;
+
+// Settings > Code engine: the built-in agent loop, or Pi (pi.dev) installed with npm into <data>\pi (LauncherLogic.PiFolder).
+// The engine (orchestrator.py --code, request "engine": "pi") starts Pi itself; the launcher only installs it and says which.
+public partial class MainWindow
+{
+    private bool _piInstalling;
+
+    private bool PiEngine => _settings.CodeEngine == "pi";
+
+    private void InitPi()
+    {
+        EnginePiRadio.IsChecked = PiEngine;
+        EngineBuiltinRadio.IsChecked = !PiEngine;
+        RefreshPiStatus();
+    }
+
+    // Refused while a reply or run is using the models (that turn already chose its engine).
+    private void CodeEngine_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_initializing)
+            return;
+        var engine = EnginePiRadio.IsChecked == true ? "pi" : "";
+        if (engine == _settings.CodeEngine)
+            return;
+        if (IsProjectRunning || _chatBusy)
+        {
+            Toast(Loc.T("runtime.wait_busy"), "#F7C873");
+            (PiEngine ? EnginePiRadio : EngineBuiltinRadio).IsChecked = true; // re-enters here with nothing to change
+            return;
+        }
+        _settings.CodeEngine = engine;
+        _settings.Save();
+        RefreshPiStatus();
+        RefreshPromptUsage();
+    }
+
+    private void RefreshPiStatus()
+    {
+        var version = LauncherLogic.InstalledPiVersion();
+        PiStatus.Text = _piInstalling ? Loc.T("pi.installing") : version is null ? (PiEngine ? Loc.T("pi.not_installed_required") : Loc.T("settings.system.pi_not_installed"))
+            : version == LauncherLogic.PiVersion ? Loc.T("pi.installed_ver", version) : Loc.T("pi.installed_tested", version, LauncherLogic.PiVersion);
+        PiInstallButton.Content = version is null ? Loc.T("settings.system.pi_install") : Loc.T("pi.reinstall_button");
+        PiInstallButton.IsEnabled = !_piInstalling;
+    }
+
+    // False, with a toast, when the Pi engine is chosen but Pi is not installed (or is being installed).
+    private bool CodeEngineReady()
+    {
+        if (!PiEngine)
+            return true;
+        if (!_piInstalling && File.Exists(LauncherLogic.PiCli))
+            return true;
+        Toast(_piInstalling ? Loc.T("pi.installing_toast") : Loc.T("pi.install_first"), "#F7C873");
+        return false;
+    }
+
+    // npm install of the pinned version into <data>\pi, without lifecycle scripts. Node.js 22.19+ must be on PATH: when it
+    // is missing or too old, a popup offers to install Node.js LTS with winget first.
+    private async void PiInstall_Click(object sender, RoutedEventArgs e) => await PiInstallAsync();
+
+    internal async Task PiInstallAsync()
+    {
+        if (_piInstalling)
+            return;
+        if (IsProjectRunning || _chatBusy)
+        {
+            Toast(Loc.T("runtime.wait_busy"), "#F7C873");
+            return;
+        }
+        _piInstalling = true;
+        RefreshPiStatus();
+        try
+        {
+            await EnsureNodeAsync();
+            Directory.CreateDirectory(LauncherLogic.PiFolder);
+            var npm = await Task.Run(() => Run("cmd.exe", "/d", "/c", "npm", "install", "--prefix", LauncherLogic.PiFolder, "--ignore-scripts",
+                "--no-audit", "--no-fund", $"{LauncherLogic.PiPackage}@{LauncherLogic.PiVersion}"));
+            if (npm.Code != 0 || !File.Exists(LauncherLogic.PiCli))
+                throw new InvalidOperationException($"npm install failed (exit code {npm.Code}): {npm.Output.Trim().Split('\n').LastOrDefault()}");
+            Log($"Pi {LauncherLogic.PiVersion} installed in {LauncherLogic.PiFolder}");
+            Toast(Loc.T("pi.installed_toast", LauncherLogic.PiVersion));
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            Log($"Pi install failed: {exception.Message}");
+            Toast(Loc.T("pi.install_failed"), "#FF667A");
+        }
+        finally
+        {
+            _piInstalling = false;
+            RefreshPiStatus();
+        }
+    }
+
+    // Throws unless node on PATH is 22.19+. If it is not, asks to install Node.js LTS with winget (Windows asks for admin
+    // rights), then re-reads PATH from the registry so this process and the engines it starts find the new node.
+    private async Task EnsureNodeAsync()
+    {
+        var version = await Task.Run(NodeVersion);
+        if (LauncherLogic.NodeVersionOk(version))
+            return;
+        var problem = version == "" ? "Node.js is not installed (node was not found on PATH)" : $"Node.js {version} is too old";
+        var uiProblem = version == "" ? Loc.T("pi.node.not_installed") : Loc.T("pi.node.too_old", version);
+        if (SidebarAsk(Loc.T("pi.node.title"), Loc.T("pi.node.message", uiProblem), Loc.T("pi.node.install_button")) is null)
+            throw new InvalidOperationException($"{problem}; install Node.js 22.19 or newer");
+        PiStatus.Text = Loc.T("pi.node.installing");
+        Log("Installing Node.js LTS with winget");
+        var winget = await Task.Run(() => Run("winget", "install", "--id", "OpenJS.NodeJS.LTS", "--exact", "--silent",
+            "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"));
+        if (winget.Code == -1)
+            throw new InvalidOperationException("winget is not available; install Node.js 22.19 or newer from https://nodejs.org");
+        Environment.SetEnvironmentVariable("PATH", LauncherLogic.MergePath(Environment.GetEnvironmentVariable("PATH"),
+            Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine), Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User)));
+        version = await Task.Run(NodeVersion);
+        if (!LauncherLogic.NodeVersionOk(version))
+            throw new InvalidOperationException($"Node.js install failed (winget exit code {winget.Code}: " +
+                $"{winget.Output.Trim().Split('\n').LastOrDefault()?.Trim()}); node reports \"{version}\"");
+        Log($"Node.js {version} installed");
+        PiStatus.Text = Loc.T("pi.installing");
+
+        static string NodeVersion() => Run("node", "--version") is (0, var output) ? output.Trim() : "";
+    }
+
+    // Exit code -1 when the program is not found.
+    private static (int Code, string Output) Run(string file, params string[] args)
+    {
+        var info = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var arg in args)
+            info.ArgumentList.Add(arg);
+        try
+        {
+            using var process = Process.Start(info)!;
+            var error = process.StandardError.ReadToEndAsync();
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            return (process.ExitCode, output + error.Result);
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return (-1, $"{file} was not found");
+        }
+    }
+}

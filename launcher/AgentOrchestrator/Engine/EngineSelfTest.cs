@@ -1,0 +1,796 @@
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace AgentOrchestrator.Engine;
+
+public static class EngineSelfTest
+{
+    public static void Run()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        // 1. ThinkSplitter: inline tags across chunk boundaries + auto-open detection
+        var sp = new ThinkSplitter(false);
+        var p1 = sp.Feed("Hello<thi");
+        var p2 = sp.Feed("nk>abc</thi");
+        var p3 = sp.Feed("nk>world");
+        var p4 = sp.Flush();
+        var combined = p1.Concat(p2).Concat(p3).Concat(p4).ToList();
+        Check(string.Concat(combined.Where(x => x.Kind == "thinking").Select(x => x.Text)) == "abc", "ThinkSplitter thinking mismatch.");
+        Check(string.Concat(combined.Where(x => x.Kind == "text").Select(x => x.Text)) == "Helloworld", "ThinkSplitter text mismatch.");
+
+        var spAuto = new ThinkSplitter(null);
+        var a1 = spAuto.Feed("deep thought</think>answer");
+        var a2 = spAuto.Flush();
+        var aAll = a1.Concat(a2).ToList();
+        Check(string.Concat(aAll.Where(x => x.Kind == "thinking").Select(x => x.Text)) == "deep thought", "ThinkSplitter auto thinking failed.");
+        Check(string.Concat(aAll.Where(x => x.Kind == "text").Select(x => x.Text)) == "answer", "ThinkSplitter auto answer failed.");
+
+        // 2. JsonExtractor: lossless comments, trailing commas, smart quotes, multiple drafts, unfinished throws IncompleteReplyException
+        var parsed = JsonExtractor.ExtractJson("""
+            <think>{"draft": 1}</think>
+            First draft: {"a": 1}
+            Final:
+            ```json
+            {
+              // comment
+              “ok”: true,
+              "note": "line1
+            line2",
+              "items": [1, 2,],
+            }
+            ```
+            """);
+        Check(parsed["ok"]?.GetValue<bool>() == true && parsed["items"]?.AsArray().Count == 2, "JsonExtractor repair failed.");
+
+        var threwIncomplete = false;
+        try { JsonExtractor.ExtractJson("""{"complete": 1} {"unfinished": """); }
+        catch (IncompleteReplyException) { threwIncomplete = true; }
+        Check(threwIncomplete, "JsonExtractor did not throw IncompleteReplyException on unfinished object.");
+
+        // 3. Looping detection
+        Check(!ReasoningUtils.Looping("short"), "Looping false positive on short.");
+        Check(ReasoningUtils.Looping(string.Concat(Enumerable.Repeat("abcd", 200))), "Looping missed repeated 4-char unit.");
+        Check(!ReasoningUtils.Looping(new string('x', 799) + "y"), "Looping false positive on non-periodic tail.");
+
+        // 4. PathGuards
+        var root = Path.Combine(Path.GetTempPath(), $"ao-engine-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            var okPath = PathGuards.PathIsAllowed("src/app.cs", ["src/*.cs"], root);
+            Check(okPath.EndsWith("app.cs", StringComparison.OrdinalIgnoreCase), "PathIsAllowed rejected valid path.");
+
+            var blockedDot = false;
+            try { PathGuards.PathIsAllowed(".git/config", ["**/*"], root); }
+            catch (WorkflowException) { blockedDot = true; }
+            Check(blockedDot, "PathIsAllowed allowed dotfile.");
+
+            var blockedProtected = false;
+            try { PathGuards.PathIsAllowed("STATE.md", ["*"], root); }
+            catch (WorkflowException) { blockedProtected = true; }
+            Check(blockedProtected, "PathIsAllowed allowed STATE.md.");
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch (IOException) { }
+        }
+
+        // 5. SlimToolResults
+        var msgs = new List<EngineMessage> { new() { Role = "user", Content = "task" } };
+        for (var i = 0; i < 8; i++)
+        {
+            msgs.Add(new EngineMessage
+            {
+                Role = "assistant",
+                Content = "",
+                ToolCalls = [new ToolCallRecord { Id = $"c{i}", Function = new ToolCallFunction { Name = "read_file", Arguments = $"{{\"path\":\"f{i}.txt\"}}" } }]
+            });
+            msgs.Add(new EngineMessage
+            {
+                Role = "tool",
+                ToolCallId = $"c{i}",
+                Content = new string('z', WorkflowConstants.StubOver + 100)
+            });
+        }
+        var slimmed = ContextAndHistory.SlimToolResults(msgs, nCtx: null);
+        Check(slimmed[2].Content.Contains("left out to save context", StringComparison.Ordinal) &&
+              slimmed[^1].Content.Length == WorkflowConstants.StubOver + 100,
+            "SlimToolResults did not slim older tool results while keeping recent rounds.");
+
+        // 6. ApiClient SSE streaming against local loopback HttpListener
+        TestLoopbackSse();
+
+        // 7. Stage 3: LlamaManager (GGUF parser, args, compatibility, stem)
+        TestLlamaManager();
+
+        // 8. Stage 3: WebAndMathTools (SSRF URL guard, HTML text cleanup, math evaluator)
+        TestWebAndMath();
+
+        // 9. Stage 3: CodeTools (path safety, file ops, cap_result, command helpers)
+        TestCodeTools();
+
+        // 10. Stage 4: ConfigAndRoles (workers, fallback, reasoning/effort, JSON repair)
+        TestConfigAndRoles();
+
+        // 11. Stage 4: TextToolCallRecovery
+        TestTextToolCallRecovery();
+
+        // 12. Stage 4: WorkflowFilesHelper & Unified Diff
+        TestWorkflowFilesAndDiff();
+
+        // 13. Stage 4: End-to-end RunChatAsync & RunCodeAsync via loopback OpenAI SSE server
+        TestEndToEndChatAndCodeLoopback();
+    }
+
+    private static void TestLoopbackSse()
+    {
+        static int FreePort()
+        {
+            var l = new TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            var p = ((IPEndPoint)l.LocalEndpoint).Port;
+            l.Stop();
+            return p;
+        }
+
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (true)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException) { break; }
+
+                if (ctx.Request.Url?.AbsolutePath == "/models")
+                {
+                    var modelsBytes = Encoding.UTF8.GetBytes("{\"data\":[{\"id\":\"test-model\",\"context_length\":32768}]}");
+                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.ContentLength64 = modelsBytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(modelsBytes).ConfigureAwait(false);
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                ctx.Response.ContentType = "text/event-stream";
+                var sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n" +
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"nk>plan</think>Hello\"}}]}\n\n" +
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"!\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n" +
+                    "data: [DONE]\n\n";
+                var bytes = Encoding.UTF8.GetBytes(sse);
+                await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+                ctx.Response.Close();
+                break;
+            }
+        });
+
+        var events = new List<(string Name, JsonObject Data)>();
+        var sink = new CallbackWorkflowSink((name, data) => events.Add((name, data)));
+        var client = new ApiClient(new RoleEndpointConfig
+        {
+            BaseUrl = $"http://127.0.0.1:{port}",
+            ApiKey = "test-key",
+            Model = "test-model",
+            Role = "planner",
+            Title = "Planner"
+        }, sink);
+
+        var reply = client.CompleteAsync(
+            "test-model",
+            [new EngineMessage { Role = "user", Content = "hi" }],
+            new JsonObject { ["max_tokens"] = 100 },
+            eventsEnabled: true).GetAwaiter().GetResult();
+
+        serverTask.GetAwaiter().GetResult();
+
+        if (reply.ReasoningContent != "plan" || reply.Content != "Hello!" || reply.ToolCalls?.Count != 1 || reply.ToolCalls[0].Function.Name != "read_file")
+            throw new InvalidOperationException("ApiClient SSE streaming failed to reassemble reasoning, text, or tool call.");
+        if (!events.Any(e => e.Name == "usage") || !events.Any(e => e.Name == "done"))
+            throw new InvalidOperationException("ApiClient SSE streaming missed usage or done event.");
+    }
+
+    private static void TestLlamaManager()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        Check(LlamaManager.ModelStem("Qwen3-30B-A3B-Q4_K_M-00001-of-00003.gguf") == "qwen330ba3b", "ModelStem split+quant strip failed.");
+        Check(LlamaManager.NotWeights("mmproj-model-f16.gguf"), "NotWeights missed mmproj.");
+        Check(!LlamaManager.NotWeights("qwen3-q4_k_m.gguf"), "NotWeights flagged main weights.");
+
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"ao-gguf-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var ggufPath = Path.Combine(tmpDir, "test-model-Q4_K_M.gguf");
+            WriteSyntheticGguf(ggufPath);
+
+            var tensors = new List<string>();
+            var meta = LlamaManager.ReadGgufMetadata(ggufPath, tensors);
+            Check(meta["general.architecture"] as string == "qwen3", "GGUF architecture mismatch.");
+            Check(Convert.ToInt32(meta["qwen3.block_count"]) == 32, "GGUF block_count mismatch.");
+            Check(tensors.Contains("blk.0.nextn.eh_proj.weight"), "GGUF tensor reader missed MTP tensor.");
+            Check(LlamaManager.BuiltinMtp(ggufPath) == true, "BuiltinMtp failed to detect nextn tensor.");
+
+            var autoLoad = new JsonObject
+            {
+                ["file"] = ggufPath,
+                ["max_seq_length"] = 32768,
+                ["gpu_layers"] = 99
+            };
+            var args = LlamaManager.LlamaArgs(ggufPath, autoLoad, 8899);
+            Check(args.Contains("-m") && args.Contains(ggufPath) && args.Contains("32768") && args.Contains("8899"),
+                "LlamaArgs missing expected flags.");
+
+            var compatSame = LlamaManager.LlamaCompatible(args, args);
+            Check(compatSame.Usable && !compatSame.NoThinking, "LlamaCompatible rejected identical args.");
+
+            var smallerCtx = new JsonObject
+            {
+                ["file"] = ggufPath,
+                ["max_seq_length"] = 16384,
+                ["gpu_layers"] = 99,
+                ["reasoning_budget"] = 0
+            };
+            var wantedSmaller = LlamaManager.LlamaArgs(ggufPath, smallerCtx, 8899);
+            var compatSmaller = LlamaManager.LlamaCompatible(args, wantedSmaller);
+            Check(compatSmaller.Usable && compatSmaller.NoThinking, "LlamaCompatible did not allow smaller ctx / noThinking delta.");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch (IOException) { }
+        }
+    }
+
+    private static void WriteSyntheticGguf(string path)
+    {
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs, Encoding.UTF8);
+
+        void WriteStr(string s)
+        {
+            var b = Encoding.UTF8.GetBytes(s);
+            bw.Write((ulong)b.Length);
+            bw.Write(b);
+        }
+
+        bw.Write(Encoding.ASCII.GetBytes("GGUF"));
+        bw.Write((uint)3); // version 3
+        bw.Write((ulong)1); // tensor count
+        bw.Write((ulong)3); // kv count
+
+        // KV 1: general.architecture = "qwen3" (type 8 = string)
+        WriteStr("general.architecture");
+        bw.Write((uint)8);
+        WriteStr("qwen3");
+
+        // KV 2: qwen3.block_count = 32 (type 4 = uint32)
+        WriteStr("qwen3.block_count");
+        bw.Write((uint)4);
+        bw.Write((uint)32);
+
+        // KV 3: qwen3.nextn_predict_layers = 1 (type 4 = uint32)
+        WriteStr("qwen3.nextn_predict_layers");
+        bw.Write((uint)4);
+        bw.Write((uint)1);
+
+        // Tensor 1: "blk.0.nextn.eh_proj.weight", n_dims=1, dim[0]=4, type=0, offset=0
+        WriteStr("blk.0.nextn.eh_proj.weight");
+        bw.Write((uint)1);
+        bw.Write((ulong)4);
+        bw.Write((uint)0);
+        bw.Write((ulong)0);
+    }
+
+    private static void TestWebAndMath()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        foreach (var badUrl in new[] { "file:///C:/Windows/win.ini", "http://127.0.0.1:8080/", "http://169.254.169.254/latest/meta-data/" })
+        {
+            var blocked = false;
+            try { WebAndMathTools.PublicUrlAsync(badUrl).GetAwaiter().GetResult(); }
+            catch (WorkflowException) { blocked = true; }
+            Check(blocked, $"PublicUrlAsync failed to block {badUrl}");
+        }
+
+        Check(!WebAndMathTools.IsGlobalIp(IPAddress.Parse("10.0.0.1")), "IsGlobalIp allowed 10/8.");
+        Check(!WebAndMathTools.IsGlobalIp(IPAddress.Parse("100.64.1.1")), "IsGlobalIp allowed CGNAT.");
+        Check(!WebAndMathTools.IsGlobalIp(IPAddress.Parse("fc00::1")), "IsGlobalIp allowed ULA IPv6.");
+        Check(WebAndMathTools.IsGlobalIp(IPAddress.Parse("93.184.216.34")), "IsGlobalIp rejected public IPv4.");
+
+        var html = "<html><head><script>secret()</script><style>p{}</style></head><body><h1>Title</h1><p>Hello &amp; <b>world</b></p></body></html>";
+        var cleaned = WebAndMathTools.HtmlText(html);
+        Check(cleaned.Contains("Title", StringComparison.Ordinal)
+              && cleaned.Contains("Hello & world", StringComparison.Ordinal)
+              && !cleaned.Contains("secret", StringComparison.Ordinal),
+            $"HtmlText failed: {cleaned}");
+
+        Check(WebAndMathTools.EvaluateMath("2 + 3 * 4") == "14", "EvaluateMath precedence failed.");
+        Check(WebAndMathTools.EvaluateMath("7 // 2 + 2 ** 3") == "11", "EvaluateMath floor-div/pow failed.");
+        Check(WebAndMathTools.EvaluateMath("sqrt(16) + min(10, 3)") == "7", "EvaluateMath functions failed.");
+
+        var mathRejected = false;
+        try { WebAndMathTools.EvaluateMath("__import__('os')"); }
+        catch (WorkflowException) { mathRejected = true; }
+        Check(mathRejected, "EvaluateMath did not reject unsafe input.");
+    }
+
+    private static void TestCodeTools()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        var root = Path.Combine(Path.GetTempPath(), $"ao-codetools-test-{Guid.NewGuid():N}");
+        var roDir = Path.Combine(root, "ro");
+        Directory.CreateDirectory(roDir);
+        try
+        {
+            List<FolderGrant> grants =
+            [
+                new() { Path = root, Access = "write" },
+                new() { Path = roDir, Access = "read" }
+            ];
+
+            Check(CodeTools.WriteFile(grants, "src/hello.txt", "line1\nline2\nline3") == "OK", "WriteFile failed.");
+            Check(CodeTools.ReplaceText(grants, "src/hello.txt", "line2", "LINE_TWO") == "OK", "ReplaceText failed.");
+            Check(CodeTools.ReplaceText(grants, "src/hello.txt", "missing", "x").StartsWith("ERROR:", StringComparison.Ordinal),
+                "ReplaceText did not report missing match.");
+
+            var read = CodeTools.ReadFile(grants, "src/hello.txt", offset: 2, limit: 1);
+            Check(read.Contains("LINE_TWO", StringComparison.Ordinal) && read.Contains("offset=3", StringComparison.Ordinal),
+                $"ReadFile window failed: {read}");
+
+            var search = CodeTools.SearchFiles(grants, "LINE_TWO");
+            Check(search.Contains("src/hello.txt:2: LINE_TWO", StringComparison.Ordinal), $"SearchFiles failed: {search}");
+
+            var list = CodeTools.ListFiles(grants);
+            Check(list.Contains("src/hello.txt", StringComparison.Ordinal), $"ListFiles failed: {list}");
+
+            var roBlocked = false;
+            try { CodeTools.WriteFile(grants, "ro/nope.txt", "x"); }
+            catch (WorkflowException) { roBlocked = true; }
+            Check(roBlocked, "CodePath allowed writing into read-only inner grant.");
+
+            var gitBlocked = false;
+            try { CodeTools.CodePath(".git/config", grants, write: false); }
+            catch (WorkflowException) { gitBlocked = true; }
+            Check(gitBlocked, "CodePath allowed reading .git.");
+
+            File.WriteAllText(Path.Combine(root, "PROJECT.md"), "# proj\n", Encoding.UTF8);
+            var markerBlocked = false;
+            try { CodeTools.WriteFile(grants, "STATE.md", "tamper"); }
+            catch (WorkflowException) { markerBlocked = true; }
+            Check(markerBlocked, "CodePath allowed overwriting STATE.md inside orchestrator project.");
+
+            // CapResult tests
+            var longLines = string.Join("\n", Enumerable.Range(1, 300).Select(i => $"L{i:D3}_" + new string('a', 40)));
+            var cappedRead = CodeTools.CapResult("read_file", longLines, new JsonObject { ["offset"] = 10 }, 1024);
+            Check(cappedRead.Contains("read on with offset=", StringComparison.Ordinal) && cappedRead.Length < longLines.Length,
+                "CapResult read_file truncation failed.");
+
+            var longCmd = new string('H', 1000) + new string('M', 2000) + new string('T', 1000);
+            var cappedCmd = CodeTools.CapResult("run_command", longCmd, null, 1024);
+            Check(cappedCmd.Contains("characters cut", StringComparison.Ordinal) && cappedCmd.StartsWith("HHH", StringComparison.Ordinal) && cappedCmd.EndsWith("TTT", StringComparison.Ordinal),
+                "CapResult run_command head/tail truncation failed.");
+
+            Check(CodeTools.CommandKey("& 'C:\\Tools\\Node.EXE' --version") == "node", "CommandKey failed.");
+            Check(CodeTools.StartsServer("npm run dev") && !CodeTools.StartsServer("npm run build"), "StartsServer detection failed.");
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch (IOException) { }
+        }
+    }
+
+    private static int AllocateLoopbackPort()
+    {
+        var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        var p = ((IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return p;
+    }
+
+    private static void TestConfigAndRoles()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        var warnings = new List<string>();
+        var cfg = new JsonObject
+        {
+            ["custom_workers"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["id"] = "ui-spec",
+                    ["title"] = "UI Specialist",
+                    ["kind"] = "specialist",
+                    ["base_url"] = "https://openrouter.ai/api/v1",
+                    ["model"] = "qwen/qwen3-coder",
+                    ["system_prompt"] = "Focus on UI.",
+                    ["description"] = "Builds clean interfaces"
+                },
+                new JsonObject
+                {
+                    ["id"] = "planner", // reserved!
+                    ["title"] = "Bad",
+                    ["kind"] = "specialist",
+                    ["base_url"] = "http://localhost:8080/v1",
+                    ["model"] = "m",
+                    ["system_prompt"] = "x",
+                    ["description"] = "d"
+                }
+            },
+            ["roles"] = new JsonObject
+            {
+                ["planner"] = new JsonObject
+                {
+                    ["base_url"] = "https://openrouter.ai/api/v1",
+                    ["api_key"] = "dummy-key",
+                    ["model"] = "test/model",
+                    ["sampling"] = new JsonObject
+                    {
+                        ["temperature"] = 0.2,
+                        ["enable_thinking"] = false
+                    }
+                },
+                ["reviewer"] = new JsonObject
+                {
+                    ["same_as"] = "planner"
+                }
+            }
+        };
+
+        var workers = ConfigAndRoles.CustomWorkers(cfg, w => warnings.Add(w));
+        Check(workers.Count == 1 && workers[0]["id"]?.ToString() == "ui-spec", "CustomWorkers validation failed.");
+        Check(warnings.Count == 1 && warnings[0].Contains("reserved", StringComparison.Ordinal), "CustomWorkers missing warning on reserved id.");
+        Check(ConfigAndRoles.SpecialistTitles(cfg).SequenceEqual(["UI Specialist"]), "SpecialistTitles mismatch.");
+
+        var taskObj = new JsonObject { ["worker"] = "UI Specialist" };
+        Check(ConfigAndRoles.FindSpecialist(taskObj, workers)?["id"]?.ToString() == "ui-spec", "FindSpecialist mismatch.");
+
+        var revRole = ConfigAndRoles.RoleConfig(cfg, "reviewer");
+        Check(revRole?["model"]?.ToString() == "test/model", "RoleConfig same_as planner fallback failed.");
+
+        var (openRouterClient, openRouterSampling) = ConfigAndRoles.RoleSettings(cfg, "planner");
+        var openRouterReq = openRouterClient.RequestDefaults(openRouterSampling);
+        Check(openRouterReq["reasoning"]?["effort"]?.ToString() == "none", "OpenRouter disable thinking translation failed.");
+
+        var withEffort = ConfigAndRoles.WithEffort(cfg, new JsonObject { ["effort"] = "high" });
+        Check(withEffort["turn_effort"]?["reasoning_effort"]?.ToString() == "high", "WithEffort failed.");
+
+        // Local auto_load reasoning_effort -> chat_template_kwargs
+        var localClient = new ApiClient(new RoleEndpointConfig
+        {
+            BaseUrl = "http://127.0.0.1:8899/v1",
+            ApiKey = "no-key",
+            LlamaPort = 8899,
+            AutoLoad = new JsonObject { ["model_path"] = "m.gguf" }
+        });
+        var localDefaults = localClient.RequestDefaults(new JsonObject
+        {
+            ["enable_thinking"] = true,
+            ["reasoning_effort"] = "medium"
+        });
+        Check(localDefaults["chat_template_kwargs"]?["enable_thinking"]?.GetValue<bool>() == true
+              && localDefaults["chat_template_kwargs"]?["reasoning_effort"]?.ToString() == "medium",
+            "Local llama.cpp chat_template_kwargs translation failed.");
+
+        // ExtractJsonWithRepairAsync via loopback repair endpoint
+        var port = AllocateLoopbackPort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var repairServerTask = Task.Run(async () =>
+        {
+            while (true)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException) { break; }
+
+                if (ctx.Request.Url?.AbsolutePath == "/models")
+                {
+                    var modelsBytes = Encoding.UTF8.GetBytes("{\"data\":[{\"id\":\"repair-model\",\"context_length\":32768}]}");
+                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.ContentLength64 = modelsBytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(modelsBytes).ConfigureAwait(false);
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                _ = await reader.ReadToEndAsync().ConfigureAwait(false);
+                var replyPayload = new JsonObject
+                {
+                    ["choices"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["index"] = 0,
+                            ["finish_reason"] = "stop",
+                            ["message"] = new JsonObject
+                            {
+                                ["role"] = "assistant",
+                                ["content"] = "{\"status\":\"COMPLETE\",\"summary\":\"repaired\"}"
+                            }
+                        }
+                    }
+                };
+                var bytes = Encoding.UTF8.GetBytes(replyPayload.ToJsonString());
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+                ctx.Response.Close();
+                break;
+            }
+        });
+
+        var repairCfg = new JsonObject
+        {
+            ["roles"] = new JsonObject
+            {
+                ["planner"] = new JsonObject
+                {
+                    ["base_url"] = $"http://127.0.0.1:{port}",
+                    ["api_key"] = "test-key",
+                    ["model"] = "repair-model"
+                }
+            }
+        };
+        var (repairedObj, _) = ConfigAndRoles.ExtractJsonWithRepairAsync(
+            repairCfg,
+            "planner",
+            "{broken json without quote",
+            NullWorkflowSink.Instance).GetAwaiter().GetResult();
+        repairServerTask.GetAwaiter().GetResult();
+        Check(repairedObj["status"]?.ToString() == "COMPLETE" && repairedObj["summary"]?.ToString() == "repaired",
+            "ExtractJsonWithRepairAsync failed.");
+    }
+
+    private static void TestTextToolCallRecovery()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        var prose = """
+            Let me check that file first:
+            {"name": "read_file", "arguments": {"path": "src/main.ts"}}
+            Wait also blocked tool:
+            {"name": "secret_tool", "arguments": {"x": 1}}
+            And a normal JSON object without name/arguments: {"hello": "world"}
+            """;
+
+        var allowed = new HashSet<string>(StringComparer.Ordinal) { "read_file", "write_file" };
+        var calls = TextToolCallRecovery.Extract(prose, allowed);
+        Check(calls.Count == 1 && calls[0].Function.Name == "read_file", "TextToolCallRecovery extracted wrong calls.");
+        Check(TextToolCallRecovery.HasValidObjectArguments(calls[0].Function.Arguments), "Valid args flagged invalid.");
+        Check(!TextToolCallRecovery.HasValidObjectArguments("{bad"), "Malformed args flagged valid.");
+    }
+
+    private static void TestWorkflowFilesAndDiff()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        // Picture call expansion & PlainPictures
+        var picLine = ImageAndExtras.PictureLine + "1024x1024, seed 42, Prompt: A calm fjord at dawn";
+        var chatReq = new JsonObject
+        {
+            ["messages"] = new JsonArray
+            {
+                new JsonObject { ["role"] = "user", ["content"] = "Draw a fjord" },
+                new JsonObject { ["role"] = "assistant", ["content"] = picLine },
+                new JsonObject { ["role"] = "user", ["content"] = "Make it brighter" }
+            }
+        };
+        var expanded = ImageAndExtras.ChatMessages(chatReq, picturesAsCalls: true);
+        Check(expanded.Count == 4 && expanded[1].ToolCalls?[0].Function.Name == "generate_image" && expanded[2].Role == "tool",
+            "ChatMessages picture expansion failed.");
+        var plain = ImageAndExtras.PlainPictures(expanded);
+        Check(plain.Count == 3 && plain[1].Role == "assistant" && plain[1].Content.Contains("I called generate_image", StringComparison.Ordinal),
+            "PlainPictures compression failed.");
+
+        // MakeDiff & SmallChange
+        var before = new Dictionary<string, string?> { ["app.js"] = "a\nb\nc\n" };
+        var afterSmall = new Dictionary<string, string?> { ["app.js"] = "a\nB\nc\n" };
+        var afterNewFile = new Dictionary<string, string?> { ["app.js"] = "a\nb\nc\n", ["extra.js"] = "1\n" };
+        var diff = WorkflowFilesHelper.MakeDiff(before, afterSmall);
+        Check(diff.Contains("--- a/app.js", StringComparison.Ordinal)
+              && diff.Contains("+++ b/app.js", StringComparison.Ordinal)
+              && diff.Contains("-b\n+B", StringComparison.Ordinal),
+            $"MakeDiff output unexpected:\n{diff}");
+        Check(WorkflowFilesHelper.SmallChange(before, afterSmall, 40), "SmallChange rejected single-line edit.");
+        Check(!WorkflowFilesHelper.SmallChange(before, afterNewFile, 40), "SmallChange allowed newly added file.");
+
+        // WriteAtomic, RecordProgress, RecordComplete, StripComplete, ReopenIfComplete
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"ao-workflow-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var events = new List<string>();
+            var sink = new CallbackWorkflowSink((name, _) => events.Add(name));
+
+            var progressRes = WorkflowFilesHelper.RecordProgress(tmpDir, "Add parser", "All cases green", sink);
+            Check(progressRes.Contains("DONE SO FAR (STATE.md): Add parser", StringComparison.Ordinal),
+                $"RecordProgress unexpected return: {progressRes}");
+            Check(events.Contains("task") && events.Contains("task_end") && events.Contains("task_start"),
+                "RecordProgress did not emit task events.");
+
+            WorkflowFilesHelper.RecordComplete(tmpDir, "Goal reached", sink);
+            Check(events.Contains("complete"), "RecordComplete missed complete event.");
+            var stateText = PromptLoader.LoadText(Path.Combine(tmpDir, "STATE.md"));
+            Check(stateText.Contains(WorkflowFilesHelper.CompleteHeading, StringComparison.Ordinal),
+                "RecordComplete did not write heading.");
+
+            WorkflowFilesHelper.ReopenIfComplete(tmpDir);
+            var reopened = PromptLoader.LoadText(Path.Combine(tmpDir, "STATE.md"));
+            Check(!reopened.Contains(WorkflowFilesHelper.CompleteHeading, StringComparison.Ordinal)
+                  && reopened.Contains("## Done: Add parser", StringComparison.Ordinal),
+                "ReopenIfComplete failed.");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch (IOException) { }
+        }
+    }
+
+    private static void TestEndToEndChatAndCodeLoopback()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        var port = AllocateLoopbackPort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var streamStep = 0;
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException) { break; }
+
+                if (ctx.Request.Url?.AbsolutePath == "/models")
+                {
+                    var modelsBytes = Encoding.UTF8.GetBytes("{\"data\":[{\"id\":\"loop-model\",\"context_length\":32768}]}");
+                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.ContentLength64 = modelsBytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(modelsBytes, cts.Token).ConfigureAwait(false);
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                var reqRaw = await reader.ReadToEndAsync(cts.Token).ConfigureAwait(false);
+                var reqObj = JsonNode.Parse(reqRaw)?.AsObject() ?? new JsonObject();
+                var isStream = reqObj["stream"] is JsonValue sv && sv.TryGetValue<bool>(out var sb) && sb;
+
+                if (isStream)
+                {
+                    var idx = Interlocked.Increment(ref streamStep);
+                    ctx.Response.ContentType = "text/event-stream";
+                    string sse;
+                    if (idx == 1)
+                    {
+                        // RunChatAsync reply
+                        sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Chat answer ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n" +
+                              "data: [DONE]\n\n";
+                    }
+                    else if (idx == 2)
+                    {
+                        // RunCodeAsync step 1: invoke write_file
+                        var argsJson = "{\"path\":\"note.txt\",\"content\":\"hello from csharp\"}".Replace("\"", "\\\"");
+                        sse = $"data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_w\",\"function\":{{\"name\":\"write_file\",\"arguments\":\"{argsJson}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":20,\"completion_tokens\":8}}}}\n\n" +
+                              "data: [DONE]\n\n";
+                    }
+                    else
+                    {
+                        // RunCodeAsync step 2: final reply
+                        sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote note.txt.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":5}}\n\n" +
+                              "data: [DONE]\n\n";
+                    }
+                    var bytes = Encoding.UTF8.GetBytes(sse);
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes, cts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    // ChatTitleAsync non-stream reply
+                    ctx.Response.ContentType = "application/json";
+                    var payload = new JsonObject
+                    {
+                        ["choices"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["index"] = 0,
+                                ["finish_reason"] = "stop",
+                                ["message"] = new JsonObject
+                                {
+                                    ["role"] = "assistant",
+                                    ["content"] = "Quick Note Write"
+                                }
+                            }
+                        }
+                    };
+                    var bytes = Encoding.UTF8.GetBytes(payload.ToJsonString());
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes, cts.Token).ConfigureAwait(false);
+                }
+                ctx.Response.Close();
+            }
+        }, cts.Token);
+
+        var projRoot = Path.Combine(Path.GetTempPath(), $"ao-e2e-proj-{Guid.NewGuid():N}");
+        var wfRoot = Path.Combine(Path.GetTempPath(), $"ao-e2e-wf-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(projRoot);
+        Directory.CreateDirectory(wfRoot);
+        try
+        {
+            var cfg = new JsonObject
+            {
+                ["roles"] = new JsonObject
+                {
+                    ["planner"] = new JsonObject
+                    {
+                        ["base_url"] = $"http://127.0.0.1:{port}",
+                        ["api_key"] = "test-key",
+                        ["model"] = "loop-model",
+                        ["sampling"] = new JsonObject { ["max_tokens"] = 256 }
+                    }
+                }
+            };
+
+            var chatEvents = new List<(string Name, JsonObject Data)>();
+            var chatSink = new CallbackWorkflowSink((n, d) => chatEvents.Add((n, d)));
+            var chatReq = new JsonObject
+            {
+                ["messages"] = new JsonArray { new JsonObject { ["role"] = "user", ["content"] = "Say ok" } }
+            };
+            var rcChat = ChatAndCodeWorkflow.RunChatAsync(cfg, chatReq, new TurnInteractionBridge(), chatSink, wfRoot, cts.Token)
+                .GetAwaiter().GetResult();
+            Check(rcChat == 0, "RunChatAsync returned non-zero.");
+            var chatReply = chatEvents.LastOrDefault(e => e.Name == "chat_reply").Data?["text"]?.ToString();
+            Check(chatReply == "Chat answer ok", $"RunChatAsync reply mismatch: {chatReply}");
+
+            var codeEvents = new List<(string Name, JsonObject Data)>();
+            var codeSink = new CallbackWorkflowSink((n, d) => codeEvents.Add((n, d)));
+            var codeReq = new JsonObject
+            {
+                ["action"] = "chat",
+                ["title"] = true,
+                ["folders"] = new JsonArray { new JsonObject { ["path"] = projRoot, ["access"] = "write" } },
+                ["messages"] = new JsonArray { new JsonObject { ["role"] = "user", ["content"] = "Write note.txt" } }
+            };
+            var rcCode = ChatAndCodeWorkflow.RunCodeAsync(cfg, codeReq, new TurnInteractionBridge(), codeSink, wfRoot, cts.Token)
+                .GetAwaiter().GetResult();
+            Check(rcCode == 0, "RunCodeAsync returned non-zero.");
+            var notePath = Path.Combine(projRoot, "note.txt");
+            Check(File.Exists(notePath) && File.ReadAllText(notePath).TrimEnd() == "hello from csharp",
+                "RunCodeAsync write_file did not create expected note.txt.");
+            var codeReply = codeEvents.LastOrDefault(e => e.Name == "code_reply").Data?["text"]?.ToString();
+            var titleEv = codeEvents.LastOrDefault(e => e.Name == "chat_title").Data?["text"]?.ToString();
+            Check(codeReply == "Wrote note.txt." && titleEv == "Quick Note Write",
+                $"RunCodeAsync reply/title mismatch: reply='{codeReply}', title='{titleEv}'");
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); listener.Close(); } catch { }
+            try { serverTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
+            try { Directory.Delete(projRoot, true); } catch (IOException) { }
+            try { Directory.Delete(wfRoot, true); } catch (IOException) { }
+        }
+    }
+}

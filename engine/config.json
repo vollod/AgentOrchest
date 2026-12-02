@@ -1,0 +1,100 @@
+{
+  "max_tasks": 20,
+  "max_review_rounds": 2,
+  "max_tool_steps": 30,
+  "project_configured": false,
+  "validation_commands": {},
+  "roles": {
+    "planner": {
+      "base_url": "http://127.0.0.1:8899/v1",
+      "timeout_seconds": 600,
+      "auto_load": {
+        "model_path": "unsloth/Qwen3.5-4B-GGUF",
+        "gguf_variant": "Q4_K_M",
+        "max_seq_length": 32768,
+        "cache_type_kv": "q8_0",
+        "n_parallel": 1,
+        "n_batch": 1024,
+        "n_ubatch": 256,
+        "gpu_memory_mode": "manual",
+        "gpu_layers": -1,
+        "speculative_type": "auto",
+        "reasoning_budget": 8192,
+        "llama_extra_args": [
+          "--flash-attn",
+          "on"
+        ]
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "max_tokens": 8192,
+        "extra_body": {
+          "top_k": 20
+        }
+      },
+      "display_name": "Qwen3.5-4B"
+    },
+    "implementer": {
+      "base_url": "http://127.0.0.1:8899/v1",
+      "timeout_seconds": 600,
+      "auto_load": {
+        "model_path": "unsloth/Qwen2.5-Coder-3B-Instruct-GGUF",
+        "max_seq_length": 32768,
+        "cache_type_kv": "q8_0",
+        "n_parallel": 1,
+        "n_batch": 1024,
+        "n_ubatch": 256,
+        "gpu_memory_mode": "manual",
+        "gpu_layers": -1,
+        "speculative_type": "off",
+        "reasoning_budget": 0,
+        "llama_extra_args": [
+          "--flash-attn",
+          "on"
+        ],
+        "gguf_variant": "Q8_0"
+      },
+      "sampling": {
+        "temperature": 0.4,
+        "top_p": 0.8,
+        "max_tokens": 8192,
+        "extra_body": {
+          "top_k": 20,
+          "repetition_penalty": 1.05
+        }
+      },
+      "display_name": "Qwen2.5-Coder-3B-Instruct"
+    },
+    "reviewer": {
+      "base_url": "http://127.0.0.1:8899/v1",
+      "timeout_seconds": 600,
+      "auto_load": {
+        "model_path": "unsloth/Phi-4-mini-instruct-GGUF",
+        "max_seq_length": 32768,
+        "cache_type_kv": "q8_0",
+        "n_parallel": 1,
+        "n_batch": 1024,
+        "n_ubatch": 256,
+        "gpu_memory_mode": "manual",
+        "gpu_layers": -1,
+        "speculative_type": "off",
+        "reasoning_budget": 4096,
+        "llama_extra_args": [
+          "--flash-attn",
+          "on"
+        ],
+        "gguf_variant": "Q5_K_M"
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "max_tokens": 8192,
+        "extra_body": {
+          "top_k": 20
+        }
+      },
+      "display_name": "Phi-4-mini-instruct"
+    }
+  }
+}
