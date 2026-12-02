@@ -6,7 +6,7 @@ using SherpaOnnx;
 
 namespace AgentOrchestrator;
 
-// Kokoro-82M v1.0 (multi-language) for sherpa-onnx in <DataRoot>\speech, downloaded only from the Text to Speech tab (Voices), in two builds:
+// Kokoro-82M v1.0 (multi-language) for sherpa-onnx in <DataRoot>\speech, downloaded only from Settings > Voice, in two builds:
 // Full quality (fp32, the default) and Compact (int8, a third of the size; it sounds tinnier, with a high-pitched edge). Each
 // from Hugging Face at a pinned revision (https://huggingface.co/<repo>/resolve/<revision>/<file>), by HubDownloader into
 // speech\<repo name>\. Checked 2026-11-26: csukuangfj/kokoro-multi-lang-v1_0 at f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b and
@@ -183,12 +183,11 @@ internal static class Tts
             ct.ThrowIfCancellationRequested();
         try
         {
-            ct.ThrowIfCancellationRequested(); // cancelled while it waited for the gate
             ObjectDisposedException.ThrowIf(_shutdown, typeof(Tts));
             var model = TtsModels.Active;
             if (!model.Ready)
-                throw new InvalidOperationException("Download the voice model in Text to Speech");
-            if (model != _loaded) // switched (Text to Speech › Voices) or deleted: this sentence reads with the new model, never one mid-way
+                throw new InvalidOperationException("Download the voice model in Settings > Voice");
+            if (model != _loaded) // switched (Settings > Voice) or deleted: this sentence reads with the new model, never one mid-way
             {
                 Unload();
                 _loaded = model;
@@ -553,9 +552,7 @@ internal sealed class SpeechPlayer : IDisposable
 
     // The saved speaker to its device number; -1 = the Windows default (""). A saved speaker that is not connected throws, so
     // the caller can say so.
-    internal static int OutputDevice(TtsSettings settings) => OutputDevice(settings.Device);
-
-    internal static int OutputDevice(string name) =>
+    private static int OutputDevice(string name) =>
         name.Length == 0 ? -1
         : Speakers().IndexOf(name) is var i and >= 0 ? i
         : throw new InvalidOperationException($"The speaker \"{name}\" is not connected");

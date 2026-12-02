@@ -27,11 +27,7 @@ internal sealed class ConversationStore
         public Dictionary<string, ContextSnapshot>? Contexts { get; set; } // Code: each worker's (by role, the lead's too); absent in older files
         public string? Summary { get; set; } // the engine's summary of Messages[..SummaryCovers] (history_compacted); null: none yet
         public int SummaryCovers { get; set; }
-        public bool MemoryUsed { get; set; } // memory touched a turn (the engine's memory_used): hosted models can't continue it; absent in older files
-        public List<TodoItem>? Todo { get; set; } // the model's last todo list (KeepWebTodo), for the to-do cards and the next turn; absent in older files
     }
-
-    public sealed record TodoItem(string Text, string State); // State: "done", "doing" or "" (open)
 
     private sealed class Group
     {
@@ -125,8 +121,6 @@ internal sealed class ConversationStore
             return null;
         var now = DateTime.Now;
         var c = new Conversation { Id = NewId(), Kind = kind, Folder = folder, Created = now, Updated = now };
-        if (kind == "code")
-            c.Worker = "planner"; // a new Code conversation talks to the lead
         _conversations[c.Id] = c;
         Write(PathOf(c.Id), c);
         _index.Items.Insert(0, c.Id);
@@ -243,13 +237,13 @@ internal sealed class ConversationStore
         return true;
     }
 
-    // A chat that now works in a folder: a Code conversation there, at the top of the ungrouped list (its project was a
-    // Chat one); its messages, summary, context and worker (the model the user chose, a Remote API one say) stay.
+    // A chat that now works in a folder: a Code conversation there (the lead answers it), at the top of the ungrouped
+    // list (its project was a Chat one); its messages, summary and context stay.
     public bool MakeCode(string id, string folder)
     {
         if (ReadOnly || Get(id) is not { Kind: "chat" } c || ListOf(id) is not { } from)
             return false;
-        (c.Kind, c.Folder) = ("code", folder);
+        (c.Kind, c.Folder, c.Worker) = ("code", folder, "planner");
         c.Updated = DateTime.Now;
         Write(PathOf(id), c);
         from.Remove(id);
@@ -432,12 +426,11 @@ internal sealed class ConversationStore
             a.Messages.Add(new("assistant", "Done."));
             a.Folders.Add(new(@"C:\Ref", "read"));
             a.Worker = "reviewer";
-            a.Todo = [new("plan", "done"), new("build", "")];
             Check(s.Save(a), "save");
             s = Reload();
             var la = s.Get(a.Id);
             Check(la is not null && la.Folder == a.Folder && la.Worker == "reviewer" && la.Created == a.Created &&
-                  la.Messages.SequenceEqual(a.Messages) && la.Folders.SequenceEqual(a.Folders) && la.Todo!.SequenceEqual(a.Todo), "round trip");
+                  la.Messages.SequenceEqual(a.Messages) && la.Folders.SequenceEqual(a.Folders), "round trip");
             Check(la!.Messages[0].Time == new DateTimeOffset(2026, 3, 4, 5, 6, 7, TimeSpan.FromHours(2)) && la.Messages[1].Time is null, "message time saved and loaded");
             Check(Ids(s.View().Ungrouped) == Of(c, b, a), "newest first");
             Check(TitleOf(la!) == "Fix the login bug please, it fails whene…" && TitleOf(s.Get(b.Id)!) == "Alpha" &&
@@ -532,17 +525,15 @@ internal sealed class ConversationStore
                 """);
             File.WriteAllText(Path.Combine(conversations, c.Id + ".json"), """{"messages":null,"folders":null,"summary":"S","summaryCovers":1}""");
             s = Reload();
-            Check(s.Get(edited) is { Folder: "", Worker: "implementer", Summary: "S", SummaryCovers: 1, MemoryUsed: false } e &&e.Messages.SequenceEqual([new LauncherLogic.ChatMessage("user", "ok"), new LauncherLogic.ChatMessage("assistant", "a", Stats: "30 tok/s")]) &&
+            Check(s.Get(edited) is { Folder: "", Worker: "implementer", Summary: "S", SummaryCovers: 1 } e && e.Messages.SequenceEqual([new LauncherLogic.ChatMessage("user", "ok"), new LauncherLogic.ChatMessage("assistant", "a", Stats: "30 tok/s")]) &&
                   e.Folders.SequenceEqual([new LauncherLogic.CodeFolder(@"Y:\lib", "read"), new LauncherLogic.CodeFolder(@"Y:\w", "write")]) &&
                   s.Get(c.Id) is { Messages.Count: 0, Folders.Count: 0, Summary: null, SummaryCovers: 0 }, "hand-edited conversation cleaned");
             // a reply's tool calls, changed files and their folders come back after a restart (its file chips)
             var chips = s.Create("", "chat")!;
             chips.Messages = [new("user", "u"), new("assistant", "a", Changes: new(3, [new("a.py", 2, 1, [new("x", "y\nz")])], [@"C:\p"]))];
-            chips.MemoryUsed = true;
             s.Save(chips);
             s = Reload();
             Check(s.Get(chips.Id)?.Messages[1].Changes is { ToolCalls: 3, Files: [{ Path: "a.py", Added: 2, Removed: 1, Edits: [{ Old: "x", New: "y\nz" }] }], Folders: [@"C:\p"] }, "a reply's file chips saved");
-            Check(s.Get(chips.Id) is { MemoryUsed: true }, "a memory-touched chat stays marked after a restart");
             s.Delete(chips.Id);
             s.Delete(edited);
             s.Delete(c.Id);
@@ -552,12 +543,10 @@ internal sealed class ConversationStore
             // its own.
             var talk = s.Create("", "chat")!;
             talk.Messages.Add(new("user", "hi"));
-            talk.Worker = "remote-worker"; // the chat's worker on a Remote API model: it stays the Code conversation's
-            Check(s.Create(@"C:\Work\New") is { Worker: "planner" } fresh && s.Delete(fresh.Id), "a new Code conversation talks to the lead");
             Check(s.Save(talk) && s.CreateGroup("Chats", "chat") is { } chats && s.MoveToGroup(talk.Id, chats), "a chat in a project");
             Check(s.MakeCode(talk.Id, @"C:\Work\Beta") && !s.MakeCode(talk.Id, @"C:\Work\Other"), "make code once");
             s = Reload();
-            Check(s.Get(talk.Id) is { Kind: "code", Folder: @"C:\Work\Beta", Worker: "remote-worker", Messages.Count: 1 } && s.View().Ungrouped[0].Id == talk.Id &&
+            Check(s.Get(talk.Id) is { Kind: "code", Folder: @"C:\Work\Beta", Worker: "planner", Messages.Count: 1 } && s.View().Ungrouped[0].Id == talk.Id &&
                   s.GroupOf(talk.Id) is null, "the chat works in the folder");
             var codeArchived = s.View().ArchivedCollapsed;
             Check(s.SetArchivedCollapsed(false, chat: true) && Reload().View() is { ChatArchivedCollapsed: false } sections && sections.ArchivedCollapsed == codeArchived,

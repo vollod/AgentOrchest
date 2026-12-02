@@ -139,12 +139,14 @@ public partial class MainWindow
     }
 
     // A Code turn or run never gets write access to the Agent Orchestrator folder (templates, prompts, orchestrator.py).
+    private static string WorkflowRootRefusal => Loc.T("code.toast.workflow_root_refusal");
+
     private bool RefuseWorkflowRoot(string project)
     {
         if (!LauncherLogic.OverlapsWorkflowRoot(project, _workflowRoot))
             return false;
         SetStatus(Loc.T("code.status.choose_project_folder"), "#F7C873");
-        Toast(Loc.T("code.toast.workflow_root_refusal"), "#F7C873");
+        Toast(WorkflowRootRefusal, "#F7C873");
         return true;
     }
 

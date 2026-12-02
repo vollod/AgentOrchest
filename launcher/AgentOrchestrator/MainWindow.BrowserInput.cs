@@ -363,15 +363,11 @@ public partial class MainWindow
         if (!_settings.BrowserInput)
             return ("ERROR: the user switched off the model's mouse and keyboard (the Model input switch in the browser panel); ask them to turn it on, or use read", null);
         if (!BrowserPanel.IsVisible)
-        {
             OpenBrowser(null);
-            await BrowserReady(); // tabs freed while closed load again
-        }
         if (number > _tabs.Count || number < 0)
             return ($"ERROR: there is no tab {number}; the open tabs:\n{TabList()}", null);
         if (number > 0)
             SelectTab(_tabs[number - 1]);
-        await BrowserReady(); // a restored tab loads as it is first shown
         if (_tab is not { } tab || tab.Web.CoreWebView2 is not { } core)
             return ("ERROR: no page is open in the browser; use open first", null);
         ShowDriving();

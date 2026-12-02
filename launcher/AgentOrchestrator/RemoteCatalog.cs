@@ -267,23 +267,6 @@ internal static class RemoteCatalog
     public static async Task<List<ImageProviderRow>> FetchImageProvidersAsync(HttpClient http, string modelId, CancellationToken ct, string? apiKey) =>
         ParseImageProviders(await GetAsync(http, $"https://openrouter.ai/api/v1/images/models/{modelId}/endpoints", apiKey, ct).ConfigureAwait(false));
 
-    // OpenRouter credit left, USD. GET /credits {"data":{"total_credits","total_usage"}} (a management key's only) gives credits − usage;
-    // GET /key {"data":{"limit_remaining"}} (any key's) the key's own limit left. null = no figure (a key without a limit).
-    public static decimal? ParseCredit(string json) => Reply(json, "OpenRouter's reply is not a credit balance.", root =>
-    {
-        var data = (root as JsonObject)?["data"] as JsonObject ?? throw new FormatException();
-        static decimal? Money(JsonNode? n) => n is JsonValue v && v.TryGetValue<decimal>(out var d) ? d : null;
-        return Money(data["total_credits"]) - Money(data["total_usage"]) ?? Money(data["limit_remaining"]);
-    });
-
-    // endpoint: "credits" or "key".
-    public static async Task<decimal?> FetchCreditAsync(HttpClient http, string endpoint, string apiKey, CancellationToken ct) =>
-        ParseCredit(await GetAsync(http, "https://openrouter.ai/api/v1/" + endpoint, apiKey, ct).ConfigureAwait(false));
-
-    // The profile's line: null (hidden) without a key, "—" before any figure, else 2 decimals ("-$0.43" when usage ran past the credit).
-    public static string? CreditText(string? apiKey, decimal? credit) => string.IsNullOrWhiteSpace(apiKey) ? null
-        : "OpenRouter Credit - " + (credit is { } c ? (c < 0 ? "-$" : "$") + Math.Abs(c).ToString("0.00", CultureInfo.InvariantCulture) : "—");
-
     private static async Task<string> GetAsync(HttpClient http, string url, string? apiKey, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -421,16 +404,6 @@ internal static class RemoteCatalog
             !imagePrices.ContainsKey("c/none") && !imagePrices.ContainsKey("d/free:free"), "image prices");
         Check(ImagePriceText(new ImagePrice(0.008m, null)) == "$0.008 / image" && ImagePriceText(new ImagePrice(null, 10m)) == "$10 / M tokens" && ImagePriceText(null) == "—", "image price text");
         try { ParseImagePrices("{\"error\":{}}"); Check(false, "junk accepted as image prices"); }
-        catch (InvalidOperationException e) when (e.Message.Contains("not a")) { }
-
-        // The profile's OpenRouter credit: credits − usage, a key's own limit left, overspent, missing figures, no key.
-        Check(CreditText("k", ParseCredit("{\"data\":{\"total_credits\":10,\"total_usage\":2.5}}")) == "OpenRouter Credit - $7.50", "credit from /credits");
-        Check(CreditText("k", ParseCredit("{\"data\":{\"limit\":20,\"limit_remaining\":12.3,\"usage\":7.7}}")) == "OpenRouter Credit - $12.30", "credit from /key");
-        Check(CreditText("k", ParseCredit("{\"data\":{\"total_credits\":5,\"total_usage\":5.426}}")) == "OpenRouter Credit - -$0.43", "overspent credit");
-        Check(ParseCredit("{\"data\":{\"total_credits\":10}}") is null && ParseCredit("{\"data\":{\"limit\":null,\"limit_remaining\":null}}") is null &&
-            CreditText("k", null) == "OpenRouter Credit - —", "credit without a figure");
-        Check(CreditText(null, 7.5m) is null && CreditText(" ", 7.5m) is null, "credit shown without a key");
-        try { ParseCredit("{\"error\":{\"code\":403}}"); Check(false, "junk accepted as credit"); }
         catch (InvalidOperationException e) when (e.Message.Contains("not a")) { }
 
         var shields = ParsePrivacy(PrivacySample);

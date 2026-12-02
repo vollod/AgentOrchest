@@ -16,7 +16,7 @@ namespace AgentOrchestrator;
 // KeyEnv on the PC that connects to it.
 internal static class ModelShare
 {
-    public const int ChatPort = 8781, ImagePort = 8782, StatsPort = 8783; // StatsPort: SystemStats's stats-only listener, up whenever Tailscale is signed in
+    public const int ChatPort = 8781, ImagePort = 8782;
     public const string OwnKeyEnv = "AO_SHARE_OWN_KEY", KeyEnv = "AO_SHARE_KEY";
     public const string Scheme = "ao-share://";
     public static string Folder => Path.Combine(AppSettings.DataRoot, "share");
@@ -40,7 +40,6 @@ internal static class ModelShare
     // The host (a Tailscale IP) as the other PC calls it: straight to ImageShare over plain HTTP (Tailscale encrypts the link).
     public static string ChatUrl(string host) => ImagesUrl(host) + "/v1";
     public static string ImagesUrl(string host) => $"http://{host}:{ImagePort}";
-    public static string StatsUrl(string host) => $"http://{host}:{StatsPort}";
 
     // 32 random bytes, base64url without padding (43 characters).
     public static string NewKey() =>

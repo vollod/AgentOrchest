@@ -41,10 +41,9 @@ There is no active source-edit request at this checkpoint. The latest user reque
 
 ## Key files
 
-- `engine\orchestrator.py` — runtime behavior and safety boundaries
-- `tests\test_orchestrator.py` — nine unit tests as of this checkpoint
-- `engine\config.json` — model and limit template
-- `templates\` — the workflow Markdown files copied into initialized projects
+- `orchestrator.py` — runtime behavior and safety boundaries
+- `test_orchestrator.py` — nine unit tests as of this checkpoint
+- `config.json` — model and limit template
 - `prompts\configurator.txt` — validation-command generation contract
 - `prompts\planner.txt` — bounded task schema
 - `prompts\implementer.txt` — implementation behavior
@@ -84,11 +83,11 @@ There is no active source-edit request at this checkpoint. The latest user reque
 ## Read next
 
 1. `.ai_documents\readme.md`
-2. `engine\orchestrator.py`
-3. `tests\test_orchestrator.py`
+2. `orchestrator.py`
+3. `test_orchestrator.py`
 4. `launcher\AgentOrchestrator\LauncherLogic.cs`
 5. `launcher\AgentOrchestrator\MainWindow.xaml.cs`
-6. `engine\config.json`
+6. `config.json`
 7. The affected target project's `PROJECT.md`, `STATE.md`, `TASK.md`, `RESULT.md`, `REVIEW.md`, and `ISSUES.md`
 
 ## Files changed in this checkpoint

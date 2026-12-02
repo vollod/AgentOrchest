@@ -25,8 +25,6 @@ internal static class ImageShare
     // POST {"model","options"}: this PC's memory estimate for one of its shared models with those load options (ServeEstimate).
     public const string EstimatePath = "/share/estimate";
     public const string UsagePath = "/share/usage"; // the profile's token usage, every PC's (UsageStats.Receive)
-    // GET /system/stats on the stats-only listener (ModelShare.StatsPort), for a PC signed in to this PC's Tailscale account (Server.Stats, SystemStats.ServeAsync).
-    public const string StatsPath = "/system/stats";
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     // Query: what follows the path's "?" ("" = none). Remote: the caller's address (set by Server).
@@ -110,7 +108,7 @@ internal static class ImageShare
     {
         if (Unauthorized(request, key) is { } refused)
             return refused;
-        var method = request.Path switch { ModelsPath => "GET", GeneratePath => "POST", UnloadPath => "POST", PresetsPath => request.Method == "POST" ? "POST" : "GET", EstimatePath => "POST", UsagePath => "POST", LoadPath or ProfilePath or AgentOrchestrator.Strata.SharePath => request.Method == "POST" ? "POST" : "GET", _ => null };
+        var method = request.Path switch { ModelsPath => "GET", GeneratePath => "POST", UnloadPath => "POST", PresetsPath => request.Method == "POST" ? "POST" : "GET", EstimatePath => "POST", UsagePath => "POST", LoadPath or ProfilePath => request.Method == "POST" ? "POST" : "GET", _ => null };
         return method is null ? Error(404, $"No such path: {request.Path}") : request.Method == method ? null : Error(405, $"{request.Path} takes {method}");
     }
 
@@ -126,15 +124,12 @@ internal static class ImageShare
     // A /v1/ request to llama-server on 127.0.0.1:upstream: its head as sent (Connection: close in place of the client's), then
     // whatever the client sends, unchanged; llama-server's reply goes back as it arrives (SSE streaming) until it closes the
     // connection. 502 when llama-server is not listening (it is restarting); null = answered.
-    // rewrite: the head's lines for another upstream (Strata.ForwardHead); down: the 502's message.
-    public static async Task<Response?> ProxyAsync(Stream client, string[] lines, byte[] rest, int upstream, CancellationToken ct,
-        Func<string[], string[]>? rewrite = null, string down = "llama-server is not running on the primary PC (it restarts by itself): try again shortly")
+    public static async Task<Response?> ProxyAsync(Stream client, string[] lines, byte[] rest, int upstream, CancellationToken ct)
     {
         using var tcp = new TcpClient();
         try { await tcp.ConnectAsync(IPAddress.Loopback, upstream, ct); }
-        catch (SocketException) { return Error(502, down); }
+        catch (SocketException) { return Error(502, "llama-server is not running on the primary PC (it restarts by itself): try again shortly"); }
         var server = tcp.GetStream();
-        lines = rewrite?.Invoke(lines) ?? lines;
         var head = string.Join("\r\n", lines.Where((line, i) => i == 0 || !line[..line.IndexOf(':')].Trim().Equals("Connection", StringComparison.OrdinalIgnoreCase)));
         await server.WriteAsync(Encoding.Latin1.GetBytes(head + "\r\nConnection: close\r\n\r\n"), ct);
         await server.WriteAsync(rest, ct);
@@ -155,7 +150,7 @@ internal static class ImageShare
     {
         var reason = response.Status switch
         {
-            200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
+            200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
             413 => "Content Too Large", 431 => "Request Header Fields Too Large", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "Internal Server Error",
         };
         var body = Encoding.UTF8.GetBytes(response.Json);
@@ -340,7 +335,7 @@ internal static class ImageShare
     }
 
     // ponytail: a task per connection, no cap; a request without the key is dropped after ReadTimeout or answered 401 at once.
-    // Add a cap if the tunnel address leaking ever becomes a load problem. The stats-only listener (always on) has one: StatsMaxOpen.
+    // Add a cap if the tunnel address leaking ever becomes a load problem.
     public sealed class Server : IDisposable
     {
         private readonly TcpListener _listener;
@@ -348,24 +343,15 @@ internal static class ImageShare
         public int Port { get; }
 
         private readonly int _upstream;
-        private readonly bool _statsOnly;
         // The current {"progress","status"} line of the generation in progress (null: none yet); read from the accept loop's threads.
         public Func<string?>? Progress { get; set; }
         // GET /share/pair, answered without the key (it checks the caller itself); null = 401 like any path without the key.
         public Func<Request, Task<Response>>? Pair { get; set; }
-        // GET /system/stats, answered without the key (it checks the caller itself, as Pair); null = 401 like any path without the key.
-        // The stats-only listener (statsOnly) answers nothing else: every other path is 404.
-        public Func<Request, Task<Response>>? Stats { get; set; }
-        // /strata/v1/...: Strata's port on 127.0.0.1 and its key, read per request; null = 404. The share key is checked first.
-        public Func<(int Port, string Key)>? Strata { get; set; }
-        // Awaited before a /v1/ request that loads a router model (AgentOrchestrator.Strata.LoadsModel): Strata makes way.
-        public Func<Task>? MakeWay { get; set; }
 
         // upstream: llama-server's port on 127.0.0.1, for /v1/.
-        public Server(IPAddress ip, int port, int upstream, Func<string> key, Func<Request, CancellationToken, Task<Response>> handle, bool statsOnly = false)
+        public Server(IPAddress ip, int port, int upstream, Func<string> key, Func<Request, CancellationToken, Task<Response>> handle)
         {
             _upstream = upstream;
-            _statsOnly = statsOnly;
             _listener = new TcpListener(ip, port);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -381,60 +367,8 @@ internal static class ImageShare
                 catch (Exception x) when (x is OperationCanceledException or ObjectDisposedException) { return; }
                 catch (SocketException) when (!_stop.IsCancellationRequested) { continue; }
                 catch (SocketException) { return; }
-                if (!_statsOnly)
-                    _ = ServeAsync(client, key, handle);
-                else if (Interlocked.Increment(ref _open) > StatsMaxOpen)
-                {
-                    Interlocked.Decrement(ref _open);
-                    client.Dispose(); // over the cap: closed at once
-                }
-                else
-                    _ = ServeStatsAsync(client);
+                _ = ServeAsync(client, key, handle);
             }
-        }
-
-        // The stats-only listener: at most StatsMaxOpen connections at once, each with StatsReadTimeout for its head.
-        public const int StatsMaxOpen = 16;
-        public static readonly TimeSpan StatsReadTimeout = TimeSpan.FromSeconds(3);
-        private int _open;
-
-        private async Task ServeStatsAsync(TcpClient client)
-        {
-            try
-            {
-                using (client)
-                {
-                    var stream = client.GetStream();
-                    var remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
-                    Response response;
-                    try
-                    {
-                        using var read = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                        read.CancelAfter(StatsReadTimeout);
-                        response = await StatsOnlyAsync(stream, remote is { IsIPv4MappedToIPv6: true } ? remote.MapToIPv4() : remote, Stats, read.Token);
-                    }
-                    catch (HttpError x) { response = Error(x.Status, x.Message); }
-                    catch (Exception x) when (x is OperationCanceledException or IOException or SocketException or ObjectDisposedException) { return; }
-                    catch (Exception x) { response = Error(500, x.Message); }
-                    try { await stream.WriteAsync(Bytes(response), _stop.Token); }
-                    catch (Exception x) when (x is OperationCanceledException or IOException or SocketException or ObjectDisposedException) { }
-                }
-            }
-            finally { Interlocked.Decrement(ref _open); }
-        }
-
-        // One request on the stats-only listener, routed on its head alone: anything but GET /system/stats is 404 or 405, a GET that
-        // declares a body is 413, and no body is ever read. read bounds only the head; stats gates the caller (SystemStats.ServeAsync).
-        internal static async Task<Response> StatsOnlyAsync(Stream stream, IPAddress? remote, Func<Request, Task<Response>>? stats, CancellationToken read)
-        {
-            var (request, _, _) = await ReadHeadAsync(stream, read);
-            if (request.Path != StatsPath || stats is null)
-                return Error(404, "Not found");
-            if (request.Method != "GET")
-                return Error(405, $"{StatsPath} takes GET");
-            if (request.Headers.TryGetValue("Content-Length", out var length) && length != "0")
-                return Error(413, $"{StatsPath} takes no body");
-            return await stats(request with { Remote = remote });
         }
 
         private async Task ServeAsync(TcpClient client, Func<string> key, Func<Request, CancellationToken, Task<Response>> handle)
@@ -452,19 +386,15 @@ internal static class ImageShare
                     {
                         read.CancelAfter(ReadTimeout); // a stalled client is dropped
                         (request, lines, rest) = await ReadHeadAsync(stream, read.Token);
-                        if (!Proxied(request.Path))
+                        if (!request.Path.StartsWith(ChatPrefix, StringComparison.Ordinal))
                             request = await ReadBodyAsync(stream, request, rest, read.Token);
                     }
                     var remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                     request = request with { Remote = remote is { IsIPv4MappedToIPv6: true } ? remote.MapToIPv4() : remote };
                     response = request.Path.StartsWith(ChatPrefix, StringComparison.Ordinal)
-                        ? Unauthorized(request, key()) ?? await ChatAsync(stream, request, lines, rest)
-                        : request.Path.StartsWith("/strata/", StringComparison.Ordinal)
-                        ? Unauthorized(request, key()) ?? await StrataAsync(stream, request, lines, rest)
+                        ? Unauthorized(request, key()) ?? await ProxyAsync(stream, lines, rest, _upstream, _stop.Token)
                         : request.Path == PairPath && Pair is { } pair
                         ? request.Method == "GET" ? await pair(request) : Error(405, $"{PairPath} takes GET")
-                        : request.Path == StatsPath && Stats is { } stats
-                        ? request.Method == "GET" ? await stats(request) : Error(405, $"{StatsPath} takes GET")
                         : Check(request, key()) ?? (request.Path == GeneratePath
                             ? await GenerateUntilGoneAsync(client.Client, stream, request, handle)
                             : await handle(request, _stop.Token));
@@ -477,26 +407,6 @@ internal static class ImageShare
                 try { await stream.WriteAsync(Bytes(response), _stop.Token); }
                 catch (Exception x) when (x is OperationCanceledException or IOException or SocketException or ObjectDisposedException) { }
             }
-        }
-
-        private static bool Proxied(string path) => path.StartsWith(ChatPrefix, StringComparison.Ordinal) || path.StartsWith("/strata/", StringComparison.Ordinal);
-
-        private async Task<Response?> ChatAsync(Stream stream, Request request, string[] lines, byte[] rest)
-        {
-            if (MakeWay is { } makeWay && AgentOrchestrator.Strata.LoadsModel(request.Method, request.Path))
-                await makeWay();
-            return await ProxyAsync(stream, lines, rest, _upstream, _stop.Token);
-        }
-
-        private async Task<Response?> StrataAsync(Stream stream, Request request, string[] lines, byte[] rest)
-        {
-            if (Strata is not { } strata || !request.Path.StartsWith(AgentOrchestrator.Strata.Prefix, StringComparison.Ordinal))
-                return Error(404, $"No such path: {request.Path}");
-            var (port, key) = strata();
-            if (AgentOrchestrator.Strata.ForwardHead(lines, key) is null)
-                return Error(400, "That path is not under /strata/v1/");
-            return await ProxyAsync(stream, lines, rest, port, _stop.Token, l => AgentOrchestrator.Strata.ForwardHead(l, key)!,
-                "Strata is not running on the primary PC: press Start Strata");
         }
 
         // The generation, cancelled when the other PC hangs up (its Cancel closes the connection): else the primary PC kept
@@ -775,39 +685,5 @@ internal static class ImageShare
             forwarded.Contains("\r\nConnection: close\r\n") && !forwarded.Contains("keep-alive", StringComparison.OrdinalIgnoreCase) && forwarded.EndsWith("\r\n\r\n" + sent),
             $"the forwarded request: {forwarded}");
         Assert(streamedFirst, "the proxy streams: the first chunk reached the client before the second was sent");
-
-        // /strata/v1/ through the share: 401 without the share key (Strata never asked); with it the request reaches Strata as
-        // /v1/... with Strata's own key in place of the share key. A POST /v1/chat/completions makes way first, a GET /v1/models not.
-        using var strataUp = new TcpListener(IPAddress.Loopback, 0);
-        strataUp.Start();
-        var makeWays = 0;
-        using var strataShare = new Server(IPAddress.Loopback, 0, closedPort, () => "k", (_, _) => Task.FromResult(Error(404, "x")))
-            { Strata = () => (((IPEndPoint)strataUp.LocalEndpoint).Port, "sk"), MakeWay = () => { Interlocked.Increment(ref makeWays); return Task.CompletedTask; } };
-        var strataBase = $"http://127.0.0.1:{strataShare.Port}";
-        Assert((int)http.GetAsync(strataBase + "/strata/v1/models").GetAwaiter().GetResult().StatusCode == 401 && !strataUp.Pending(), "Strata through the share refuses a request without the share key");
-        var strataSeen = Task.Run(async () =>
-        {
-            using var up = await strataUp.AcceptTcpClientAsync();
-            var s = up.GetStream();
-            var seen = new MemoryStream();
-            var buffer = new byte[4096];
-            while (!Encoding.Latin1.GetString(seen.ToArray()).EndsWith("{}"))
-                seen.Write(buffer, 0, await s.ReadAsync(buffer) is > 0 and var n ? n : throw new IOException("the request ended early"));
-            await s.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray());
-            return Encoding.Latin1.GetString(seen.ToArray());
-        });
-        using (var ask = new HttpRequestMessage(HttpMethod.Post, strataBase + "/strata/v1/chat/completions") { Headers = { Authorization = new("Bearer", "k") }, Content = new StringContent("{}") })
-        using (var strataAnswer = http.Send(ask))
-            Assert((int)strataAnswer.StatusCode == 200 && strataAnswer.Content.ReadAsStringAsync().GetAwaiter().GetResult() == "ok", "Strata's reply comes back");
-        var strataHead = strataSeen.GetAwaiter().GetResult();
-        Assert(strataHead.StartsWith("POST /v1/chat/completions HTTP/1.1\r\n") && strataHead.Contains("\r\nAuthorization: Bearer sk\r\n") && !strataHead.Contains("Bearer k\r\n"),
-            $"Strata gets its own key, never the share key: {strataHead.Replace("Bearer k", "Bearer <share key>")}");
-        Assert(makeWays == 0, "a Strata request does not make way");
-        using (var getModels = new HttpRequestMessage(HttpMethod.Get, strataBase + "/v1/models") { Headers = { Authorization = new("Bearer", "k") } })
-            http.Send(getModels).Dispose();
-        Assert(makeWays == 0, "GET /v1/models does not make way");
-        using (var postChat = new HttpRequestMessage(HttpMethod.Post, strataBase + "/v1/chat/completions") { Headers = { Authorization = new("Bearer", "k") }, Content = new StringContent("{}") })
-            http.Send(postChat).Dispose();
-        Assert(makeWays == 1, "POST /v1/chat/completions makes way");
     }
 }

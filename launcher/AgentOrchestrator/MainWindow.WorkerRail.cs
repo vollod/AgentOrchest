@@ -52,7 +52,6 @@ public partial class MainWindow
             p.Visibility = Visibility.Collapsed;
         WorkerRail.Visibility = Visibility.Visible;
         SlideColumn(page, collapsed: true, slide);
-        ArmWebIdle();
     }
 
     // The pages that take the right column in place of the rail: the browser, the editor and the terminal.
@@ -72,7 +71,6 @@ public partial class MainWindow
         page.Visibility = Visibility.Visible;
         if (!swap)
             SlideColumn(page, collapsed: false, slide: true);
-        ArmWebIdle();
     }
 
     // The right column between the rail (collapsed) and the browser at its saved width. slide: the

@@ -160,7 +160,7 @@ internal static class ImageMetadata
         catch (JsonException) { return value.Trim('"'); }
     }
 
-    // A tEXt chunk put after the IHDR (the self-test, --ui-smoke and ScaleTo), with its CRC so other programs keep it too.
+    // A tEXt chunk put after the IHDR (the self-test and --ui-smoke; CRC left zero, which the reader does not check).
     internal static byte[] WithText(byte[] png, string key, string text)
     {
         var data = Encoding.Latin1.GetBytes($"{key}\0{text}");
@@ -168,35 +168,8 @@ internal static class ImageMetadata
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(chunk, (uint)data.Length);
         Encoding.ASCII.GetBytes("tEXt").CopyTo(chunk, 4);
         data.CopyTo(chunk, 8);
-        var crc = 0xFFFFFFFFu; // PNG's CRC-32 of the type and data
-        foreach (var b in chunk.AsSpan(4, 4 + data.Length))
-        {
-            crc ^= b;
-            for (var k = 0; k < 8; k++)
-                crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
-        }
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(chunk.AsSpan(8 + data.Length), ~crc);
         const int afterHeader = 8 + 25;
         return [.. png[..afterHeader], .. chunk, .. png[afterHeader..]];
-    }
-
-    // A picture scaled to exactly width x height (generate_image's image: the start picture's own size), its "parameters" text kept.
-    internal static void ScaleTo(string file, int width, int height)
-    {
-        var bytes = File.ReadAllBytes(file);
-        var frame = BitmapFrame.Create(new MemoryStream(bytes), BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-        var visual = new System.Windows.Media.DrawingVisual();
-        System.Windows.Media.RenderOptions.SetBitmapScalingMode(visual, System.Windows.Media.BitmapScalingMode.HighQuality);
-        using (var dc = visual.RenderOpen())
-            dc.DrawImage(frame, new System.Windows.Rect(0, 0, width, height));
-        var target = new RenderTargetBitmap(width, height, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
-        target.Render(visual);
-        var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(new FormatConvertedBitmap(target, System.Windows.Media.PixelFormats.Bgr24, null, 0)));
-        using var stream = new MemoryStream();
-        encoder.Save(stream);
-        var png = stream.ToArray();
-        File.WriteAllBytes(file, PngText(bytes, "parameters") is { } text ? WithText(png, "parameters", text) : png);
     }
 
     internal static byte[] TinyPng()
@@ -240,10 +213,6 @@ internal static class ImageMetadata
         {
             File.WriteAllBytes(file, WithText(png, "parameters", a1111));
             Check(Parse(ReadParameters(file))?.Negative == "blurry, lowres,\nbad hands", "a PNG file read from disk");
-            Check(WithText(png, "k", "")[(33 + 10)..(33 + 14)] is [0x6A, 0x2A, 0x6C, 0xE0], "the tEXt chunk's CRC");
-            ScaleTo(file, 7, 5); // a 1x1 picture, as a start picture's rounded size is scaled back to its own
-            var scaled = BitmapFrame.Create(new MemoryStream(File.ReadAllBytes(file)), BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-            Check(scaled is { PixelWidth: 7, PixelHeight: 5 } && ReadParameters(file) == a1111, "ScaleTo: the exact size, the parameters text kept");
         }
         finally { File.Delete(file); }
     }

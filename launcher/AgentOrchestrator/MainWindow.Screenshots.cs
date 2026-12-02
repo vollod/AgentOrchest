@@ -15,11 +15,10 @@ public partial class MainWindow
     // Saves a picture of target (rendered without a screen) as a PNG.
     internal static void SavePicture(FrameworkElement target, string path) => SavePicture(Picture(target, target), path);
 
-    // At the monitor's DPI, or at 96 DPI (one pixel per DIP: --screenshots' 1920x1080 window is 1920x1080 px whatever the scaling).
-    private static RenderTargetBitmap Picture(Visual visual, FrameworkElement size, bool at96 = false)
+    private static RenderTargetBitmap Picture(Visual visual, FrameworkElement size)
     {
-        var dpi = at96 ? new DpiScale(1, 1) : VisualTreeHelper.GetDpi(size);
-        var bitmap = new RenderTargetBitmap((int)Math.Round(size.ActualWidth * dpi.DpiScaleX), (int)Math.Round(size.ActualHeight * dpi.DpiScaleY),
+        var dpi = VisualTreeHelper.GetDpi(size);
+        var bitmap = new RenderTargetBitmap((int)(size.ActualWidth * dpi.DpiScaleX), (int)(size.ActualHeight * dpi.DpiScaleY),
             dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
         bitmap.Render(visual);
         return bitmap;
@@ -59,11 +58,6 @@ public partial class MainWindow
     {
         _settingsShow = window => { window.ShowActivated = false; window.Show(); };
         _dialogsQuiet = true;
-        // Paths a picture may show stay neutral: the Hugging Face cache (Model Hub's folder chip, the Images page's models line).
-        Environment.SetEnvironmentVariable("HF_HUB_CACHE", @"C:\Models\huggingface\hub");
-        // and the sidebar's profile row: a sample name, never the Windows user name it falls back to (memory only, never saved).
-        _settings.ProfileName = "Sam";
-        RefreshProfile();
         static Task Settle() => Task.Delay(800);
         var view = _store.View();
         var entries = view.Ungrouped.Concat(view.Groups.SelectMany(g => g.Items)).ToList();
@@ -75,18 +69,7 @@ public partial class MainWindow
             _settings.ThemeAccents[theme] = accent;
             ApplyTheme();
         }
-        void Snap(string name) => SavePicture(Picture(this, this, at96: true), Path.Combine(folder, name + ".png"));
-        // A dialog as it shows on screen: centred over the window's picture.
-        void SnapDialog(string name, Window dialog)
-        {
-            var visual = new DrawingVisual();
-            using (var dc = visual.RenderOpen())
-            {
-                dc.DrawImage(Picture(this, this, at96: true), new Rect(0, 0, ActualWidth, ActualHeight));
-                dc.DrawImage(Picture(dialog, dialog, at96: true), new Rect((ActualWidth - dialog.ActualWidth) / 2, (ActualHeight - dialog.ActualHeight) / 2, dialog.ActualWidth, dialog.ActualHeight));
-            }
-            SavePicture(Picture(visual, this, at96: true), Path.Combine(folder, name + ".png"));
-        }
+        void Snap(string name, FrameworkElement? target = null) => SavePicture(target ?? this, Path.Combine(folder, name + ".png"));
         // The browser's page is a WebView2 window, which a WPF picture leaves blank: its own capture is drawn over that spot.
         async Task SnapBrowser(string name)
         {
@@ -96,14 +79,14 @@ public partial class MainWindow
             await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, shot);
             shot.Position = 0;
             var page = BitmapFrame.Create(shot, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-            var window = Picture(this, this, at96: true);
+            var window = Picture(this, this);
             var visual = new DrawingVisual();
             using (var dc = visual.RenderOpen())
             {
                 dc.DrawImage(window, new Rect(0, 0, ActualWidth, ActualHeight));
                 dc.DrawImage(page, new Rect(_web.TranslatePoint(new Point(), this), new Size(_web.ActualWidth, _web.ActualHeight)));
             }
-            SavePicture(Picture(visual, this, at96: true), Path.Combine(folder, name + ".png"));
+            SavePicture(Picture(visual, this), Path.Combine(folder, name + ".png"));
         }
 
         await Settle();
@@ -146,61 +129,6 @@ public partial class MainWindow
         await _searchRun;
         Snap("search");
         CloseSearch();
-        // The call view over the chat, speaking: the visualizer fed made-up levels (no microphone, no model, no call).
-        if (chat is not null)
-        {
-            OpenChatConversation(chat.Id);
-            ShowView(chat: true);
-            ShowCallState(CallState.Speaking);
-            var random = new Random(7);
-            for (var i = 0; i < 40; i++)
-            {
-                CallVisual.Feed(Enumerable.Range(0, 16).Select(b => (float)(0.25 + 0.6 * random.NextDouble() * Math.Exp(-b / 6.0))).ToArray(), true);
-                await Task.Delay(50);
-            }
-            Snap("voice");
-            ShowCallState(CallState.Idle);
-            await Settle();
-            ShowView();
-        }
-        // The Images page on the seeded pictures (<data>\images); each model's quant list as shipped, so nothing asks Hugging Face.
-        foreach (var recipe in ImageGen.Recipes)
-            _imgQuantLists.TryAdd(recipe.Id, [recipe.Files[0]]);
-        OpenImages();
-        await Settle();
-        Snap("images");
-        CloseImages();
-        CloseTts();
-        CloseSystemMonitor();
-        // Model Hub on the canned /api/models replies, the first model's detail open.
-        HubHttpHandlerFactory = () => new HubFakeHandler();
-        (_hubHttp, HubVramGiBOverride, HubRamGiBOverride) = (null, 16, 64);
-        _hubPageCache.Clear();
-        OpenModelHub();
-        await _hubTask;
-        await Settle();
-        if (HubRows().FirstOrDefault() is { } first)
-        {
-            SmokeClick(first);
-            await _hubDetailTask;
-        }
-        await Settle();
-        Snap("model-hub");
-        CloseModelHub();
-        // Memory & Knowledge on the seeded learning folder (<data>\learning), read by memory.py and knowledge.py: Memory on top, then scrolled to Knowledge.
-        OpenMemoryKnowledge();
-        for (var i = 0; i < 150 && !MemoryKnowledgeDrawn; i++)
-            await Task.Delay(100);
-        await Settle();
-        Snap("memory");
-        _knowledgePart!.BringIntoView();
-        await Settle();
-        Snap("knowledge");
-        CloseLearning();
-        OpenSkills();
-        await Settle();
-        Snap("skills");
-        CloseSkills();
         // The Remote API page on the canned OpenRouter replies, a model chosen, two providers ticked, enough providers to scroll,
         // the table sorted by input price, Cheapest on and a max output price.
         _remoteHttp = new HttpClient(new RemoteApiFakeHandler { ExtraProviders = 6, PricedModels = true }); // max out 0.5 below hides two models and the Extras
@@ -219,7 +147,7 @@ public partial class MainWindow
             foreach (var tab in SettingsTabs.Children.OfType<RadioButton>().Where(t => t.Tag as string == "Appearance"))
                 tab.IsChecked = true;
             await Settle();
-            SnapDialog("settings-appearance", settings);
+            Snap("settings-appearance", settings);
             settings.Close();
         }
     }

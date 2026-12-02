@@ -13,7 +13,7 @@ using NAudio.Wave;
 
 namespace AgentOrchestrator;
 
-// Chatterbox Turbo (Resemble AI, 350M, MIT, English) in <DataRoot>\chatterbox, installed only from the Text to Speech tab (Voices).
+// Chatterbox Turbo (Resemble AI, 350M, MIT, English) in <DataRoot>\chatterbox, installed only from Settings > Voice.
 //
 // Runtime, decided 2026-11-26 on this PC (RTX 5080 16 GB, driver 617.42): the official ONNX export run in-process with ONNX
 // Runtime's DirectML provider, not a Python sidecar. The first real run (G4) put only the decoder on DirectML (Engine says why).
@@ -236,7 +236,7 @@ internal static class Chatterbox
     private static string? _failure; // the last load error: no retry until it expires, Retry or Unload (Install, Uninstall)
     private static DateTime _failedAt;
     internal static TimeSpan FailureFor = TimeSpan.FromSeconds(60);
-    // The load error while it holds (the Text to Speech › Voices row shows it with Retry), else null.
+    // The load error while it holds (the Settings > Voice row shows it with Retry), else null.
     public static string? Failure => _failure is { } f && DateTime.UtcNow - _failedAt < FailureFor ? f : null;
     public static void Retry() => _failure = null;
     private static CancellationTokenSource _stop = new(); // Unload cancels it: the synthesis or load in progress ends at its next step
@@ -259,7 +259,7 @@ internal static class Chatterbox
     private static int _tokens; // speech tokens made and the language model's time on them (--chatterbox-say)
     private static double _lmSeconds;
 
-    // Where the loaded engine runs ("CUDA", ...), or null when not loaded: the Text to Speech › Voices status line.
+    // Where the loaded engine runs ("CUDA", ...), or null when not loaded: the Settings > Voice status line.
     public static string? Provider => Slot.Value?.Provider;
     public static bool Loaded => Slot.Loaded;
 
@@ -349,7 +349,7 @@ internal static class Chatterbox
                 finally { Slot.Touch(); }
             }
             if (!ChatterboxRuntime.Ready)
-                throw new InvalidOperationException("Install Chatterbox in Text to Speech");
+                throw new InvalidOperationException("Install Chatterbox in Settings > Voice");
             var engine = Load(ct);
             var clip = ChatterboxRuntime.ClipPath(voice);
             var key = clip + "|" + File.GetLastWriteTimeUtc(clip).Ticks;

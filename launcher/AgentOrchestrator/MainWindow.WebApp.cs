@@ -284,7 +284,7 @@ public partial class MainWindow
         timer.Stop();
     }
 
-    private (int, object) WebNotFound => (404, new { error = Loc.T("web.err.not_found") });
+    private static (int, object) WebNotFound => (404, new { error = Loc.T("web.err.not_found") });
 
     // The phone app's API (WebServer has checked the caller). What reads the window's state runs on the UI thread.
     private async Task<(int Status, object Body)> WebApi(string method, string path, IReadOnlyDictionary<string, string> query, byte[] body, string contentType, string? fileName)
@@ -540,9 +540,9 @@ public partial class MainWindow
 
     private object WebLocale() => new
     {
-        language = Loc.Current,
+        language = Loc.Shared.Current,
         languages = Loc.Languages.Select(l => new { code = l.Code, name = l.NativeName }),
-        strings = Loc.DictionaryFor(Loc.Current),
+        strings = Loc.DictionaryFor(Loc.Shared.Current),
     };
 
     // This PC first, then the owner's other PCs on the tailnet, each asked for its /api/hello at once: one that answers is online.

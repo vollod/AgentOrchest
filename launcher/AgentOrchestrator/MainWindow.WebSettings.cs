@@ -107,7 +107,7 @@ public partial class MainWindow
             case "share" or "share.on":
                 if (Press(ShareToggle) is { Item1: not 200 } stopped)
                     return stopped;
-                return _settings.ShareModels == flag ? Ok() : (409, new { error = _shareState }); // StartShare's reason (llama-server, Tailscale)
+                return _settings.ShareModels == flag ? Ok() : (409, new { error = _shareStateText() }); // StartShare's reason (llama-server, Tailscale)
             case "workflow" or "codeEngine":
                 var allowed = key == "workflow" ? new[] { "dual", "tri", "solo" } : ["", "pi"];
                 if (text is null || !allowed.Contains(text))
@@ -159,11 +159,11 @@ public partial class MainWindow
 
         var langRu = await Set("language", "\"ru\"");
         if (langRu.Status != 200 || langRu.Body?["settings"]?["general"]?["language"]?.ToString() != "ru" ||
-            AppSettings.Load().Language != "ru" || Loc.Current != "ru")
+            AppSettings.Load().Language != "ru" || Loc.Shared.Current != "ru")
             return Fail($"language ru: {langRu.Body}");
         var langEn = await Set("language", "\"en\"");
         if (langEn.Status != 200 || langEn.Body?["settings"]?["general"]?["language"]?.ToString() != "en" ||
-            AppSettings.Load().Language != "en" || Loc.Current != "en")
+            AppSettings.Load().Language != "en" || Loc.Shared.Current != "en")
             return Fail($"language en: {langEn.Body}");
 
         var notify = !_settings.NotifyWhenDone;

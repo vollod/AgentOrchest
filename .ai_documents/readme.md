@@ -69,35 +69,35 @@ Default bounds are 20 tasks, two review-repair rounds, and 30 tool steps per age
 From the Agent Setup root:
 
 ```powershell
-python .\engine\orchestrator.py --project 'Y:\path\to\initialized-project' --once
+python .\orchestrator.py --project 'Y:\path\to\initialized-project' --once
 ```
 
 Set `AGENT_ORCHESTRATOR_LLAMA_SERVER` to the full path of `llama-server.exe` for direct command-line use.
 
 ## Source layout
 
-- `engine\orchestrator.py` — orchestration loop, API client, tools, validation boundaries, and recovery logic.
-- `engine\config.json` — initialization template and local model configuration.
+- `orchestrator.py` — orchestration loop, API client, tools, validation boundaries, and recovery logic.
+- `config.json` — initialization template and local model configuration.
 - `prompts\` — Planner, Implementer, Reviewer, and Configurator system prompts.
 - `launcher\AgentOrchestrator\` — WPF launcher source.
 - `dist\Agent Orchestrator.exe` — published self-contained Windows launcher.
-- `tests\test_orchestrator.py` — Python unit tests for parsing, safety, configuration, and correction behavior.
-- `templates\` — workflow Markdown files copied into initialized projects.
+- `test_orchestrator.py` — Python unit tests for parsing, safety, configuration, and correction behavior.
+- Root workflow Markdown files — templates copied into initialized projects.
 
 ## Build and verification
 
 Python tests:
 
 ```powershell
-python -m unittest discover -s tests -t . -v
-python -m py_compile engine\orchestrator.py
+python -m unittest -v
+python -m py_compile orchestrator.py
 ```
 
 Launcher build and self-test:
 
 ```powershell
 dotnet build .\launcher\AgentOrchestrator\AgentOrchestrator.csproj -c Release -r win-x64 --self-contained true --no-restore
-$p = Start-Process '.\launcher\AgentOrchestrator\bin\Release\net8.0-windows10.0.17763.0\win-x64\Agent Orchestrator.exe' -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru
+$p = Start-Process '.\launcher\AgentOrchestrator\bin\Release\net8.0-windows\win-x64\Agent Orchestrator.exe' -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru
 $p.ExitCode
 ```
 
@@ -111,6 +111,6 @@ Publish the single-file launcher to `dist\` (close the app first), then commit a
 
 - Do not expose environment variables or copied credentials in logs or handoffs.
 - Do not edit project workflow records while a run is active.
-- The EXE may move only with access to the Agent Setup tree containing `engine\orchestrator.py`, `engine\config.json`, `templates\`, and `prompts\`.
+- The EXE may move only with access to the Agent Setup tree containing `orchestrator.py`, `config.json`, and `prompts\`.
 - Generated application code can still be harmful even when file and command scope is bounded.
 - Treat model output as untrusted until deterministic validation and Reviewer evidence support it.

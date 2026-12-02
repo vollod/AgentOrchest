@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "AgentOrchestrator": {
+      "commandName": "Project",
+      "commandLineArgs": "--self-test"
+    }
+  }
+}
