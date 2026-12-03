@@ -17,7 +17,7 @@ export const stale = (names, version) => names.filter(n => n.startsWith('ao-shel
 // cache, else the network).
 export function route({ url, method, mode }, origin) {
   const u = new URL(url);
-  if (method !== 'GET' || u.origin !== origin || u.pathname.startsWith('/api/')) return 'pass';
+  if (method !== 'GET' || u.origin !== origin || u.pathname.startsWith('/api/') || u.searchParams.has('token')) return 'pass';
   return mode === 'navigate' ? 'page' : 'shell';
 }
 

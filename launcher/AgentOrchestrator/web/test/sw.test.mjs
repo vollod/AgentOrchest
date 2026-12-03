@@ -21,6 +21,7 @@ test('the API, other origins and anything but GET pass through', () => {
   assert.equal(route(req('/api/conversation/a/events'), here), 'pass');
   assert.equal(route(req('/api/file?path=x.png', 'no-cors'), here), 'pass');
   assert.equal(route(req('/api/', 'navigate'), here), 'pass');
+  assert.equal(route(req('/?token=secret', 'navigate'), here), 'pass');
   assert.equal(route({ url: 'https://laptop.tail0000.ts.net/styles.css', mode: 'cors', method: 'GET' }, here), 'pass');
   assert.equal(route({ url: 'https://laptop.tail0000.ts.net/', mode: 'navigate', method: 'GET' }, here), 'pass');
   assert.equal(route(req('/upload', 'cors', 'POST'), here), 'pass');

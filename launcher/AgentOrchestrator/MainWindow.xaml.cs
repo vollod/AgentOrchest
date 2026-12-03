@@ -50,6 +50,7 @@ public partial class MainWindow : Window
     private bool _initializing = true, _polling;
 
     private string _currentLang = "en";
+    private bool _suppressLangRefresh;
 
     public MainWindow()
     {
@@ -59,7 +60,11 @@ public partial class MainWindow : Window
         Loc.SetLanguage(_settings.Language);
         _currentLang = Loc.Shared.Current;
         InitializeComponent();
-        Loc.LanguageChanged += () => Dispatcher.BeginInvoke(RefreshLocalizedUi);
+        Loc.LanguageChanged += () =>
+        {
+            if (!_suppressLangRefresh)
+                Dispatcher.BeginInvoke(RefreshLocalizedUi);
+        };
         // Chatterbox voices ("cb:" + Name) resolve against the library; a read whose Chatterbox voice could not read says so once
         VoiceChoice.Library = () => _settings.ChatterboxVoices;
         SpeechPlayer.FellBack += note => Dispatcher.BeginInvoke(() => Toast(note, "#F7C873"));
@@ -1183,7 +1188,6 @@ public partial class MainWindow : Window
             }
             var total = drainMs.Sum() + frameMs.Sum() + layoutMs.Sum();
             var stream = chunks.Count * 1000.0 / 120;
-            double Tenth(int t) => drainMs[t] + frameMs[t] + layoutMs[t];
             var report = $"long code stream: {chunks.Count:N0} chunks, {stream / 1000:0.0} s of stream, UI {total / 1000:0.00} s " +
                          $"(drain {drainMs.Sum() / 1000:0.00}, frames {frameMs.Sum() / 1000:0.00}, layout {layoutMs.Sum() / 1000:0.00}); per tenth ms: " +
                          string.Join(" ", Enumerable.Range(0, 10).Select(t => $"{drainMs[t]:0}/{frameMs[t]:0}/{layoutMs[t]:0}"));
@@ -1230,6 +1234,15 @@ public partial class MainWindow : Window
 
         await Settle();
         if (!WorkerRail.IsVisible || ModelSettingsView.IsVisible) // the right column is the rail
+            return Fail();
+        // Language switch right after startup (before lazy views like Images are built) must not throw.
+        SetLanguage("ru");
+        await Settle();
+        if (_settings.Language != "ru" || Loc.Shared.Current != "ru")
+            return Fail();
+        SetLanguage("en");
+        await Settle();
+        if (_settings.Language != "en" || Loc.Shared.Current != "en")
             return Fail();
         Snap("1-idle");
         SetSidebar(true);
@@ -3793,7 +3806,7 @@ public partial class MainWindow : Window
                     (beta.IsChecked, alpha.IsChecked) = (true, true);
                     SmokeClick(beta);
                     SmokeClick(alpha);
-                    if (ReadImageSettings().RemoteProvider != "beta, alpha/fp8")
+                    if (ReadImageSettings().RemoteProvider != "beta, alpha/fp8" || imgPopup is null)
                         return Fail();
                     imgPopup.Close();
                     // Generate on OpenRouter: the request, the key, the pictures, the errors
@@ -6347,7 +6360,9 @@ public partial class MainWindow : Window
             SelectTagged(LanguageBox, normalized);
             _initializing = wasInit;
         }
-        Loc.SetLanguage(normalized);
+        _suppressLangRefresh = true;
+        try { Loc.SetLanguage(normalized); }
+        finally { _suppressLangRefresh = false; }
         RefreshLocalizedUi();
     }
 

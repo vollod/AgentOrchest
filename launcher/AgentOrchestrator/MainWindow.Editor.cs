@@ -214,9 +214,9 @@ public partial class MainWindow
                 return;
             }
             var markdown = LanguageOf(path) is "md" or "markdown";
-            var changes = _editorShowChanges && _editorEdits is { } edited ? DiffView(text, edited) : default;
-            if (_editorShowChanges && !(changes.Kinds?.Any(k => k != ' ') ?? false))
-                (_editorEdits, _editorShowChanges, changes) = (null, false, default); // none of its edits is in the file any more
+            var changes = _editorShowChanges && _editorEdits is { } edited ? DiffView(text, edited) : (Text: "", Kinds: [], Numbers: []);
+            if (_editorShowChanges && !changes.Kinds.Any(k => k != ' '))
+                (_editorEdits, _editorShowChanges, changes) = (null, false, ("", [], [])); // none of its edits is in the file any more
             SyncEditorModes(markdown);
             if (markdown && !_editorAsText && !_editorShowChanges)
             {

@@ -61,7 +61,7 @@ export function latestOnly(fn) {
 
 async function call(path, init) {
   let res;
-  try { res = await fetch(api.base + path, { credentials: 'omit', ...init }); }
+  try { res = await fetch(api.base + path, { credentials: 'same-origin', ...init }); }
   catch { throw Object.assign(new Error(t('err.unreachable')), { status: 0 }); }
   const body = await res.json().catch(() => null);
   if (!res.ok) throw Object.assign(new Error(body?.error || `HTTP ${res.status}`), { status: res.status, body });

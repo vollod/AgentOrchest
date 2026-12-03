@@ -26,7 +26,8 @@ public partial class MainWindow
             languages = Loc.Languages.Select(l => new { code = l.Code, name = l.NativeName }),
             startWithWindows = StartsWithWindows(), notifyWhenDone = _settings.NotifyWhenDone, linkOpen = _settings.LinkOpen,
             followTabs = _settings.FollowTabs is >= 3 and <= 10 ? _settings.FollowTabs : 11, computerUse = _settings.ComputerUse,
-            computerApps = _settings.ComputerApps, stats = StatsSummary.Text, phoneApp = new { on = _settings.WebAppOn, address = WebAppAddress ?? "" },
+            computerApps = _settings.ComputerApps, stats = StatsSummary.Text,
+            phoneApp = new { on = _settings.WebAppOn, address = _webLocalToken is not null && _webApp?.Port is { } p ? $"http://127.0.0.1:{p}/" : WebAppAddress ?? "" },
         },
         appearance = new
         {

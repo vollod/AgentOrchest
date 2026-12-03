@@ -76,6 +76,7 @@ public partial class MainWindow
         _sidebarMenus.Clear();
         _sidebarDrops.Clear();
         var view = _store.View();
+#pragma warning disable CS0162
         if (AppSettings.Unified) // the test build: no Chat/Code switch; Chat's section on top, Code's below, each with its own lists
         {
             SidebarList.Children.Add(SidebarAction("", "New", Loc.T("common.new"), NewSidebarChat)); // a chat; the CODE section's + starts a Code one
@@ -96,6 +97,7 @@ public partial class MainWindow
             SidebarList.Children.Add(SidebarAction("", "Images", Loc.T("images.nav"), OpenImages));
             AddSidebarSection(view, NavChat.IsChecked == true, null);
         }
+#pragma warning restore CS0162
         RefreshTitleChat(view);
     }
 

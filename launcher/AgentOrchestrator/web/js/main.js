@@ -291,13 +291,19 @@ function registerWorker() {
   if (!sw) return;
   const had = !!sw.controller;
   sw.addEventListener('controllerchange', () => { if (had) location.reload(); });
-  fetch('/api/hello').then(r => r.ok ? r.json() : Promise.reject())
+  fetch('/api/hello', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : Promise.reject())
     .then(me => sw.register('sw.js?v=' + encodeURIComponent(me.shell), { type: 'module' }))
     .catch(err => console.warn('Service worker not registered:', err));
 }
 
-// On start: the remembered PC if it answers within 5 s, else this one; one that refuses (an HTTP answer) is forgotten.
+// On start: strip any bootstrap ?token= from the URL bar (server already issued the HttpOnly cookie), then connect.
 document.addEventListener('DOMContentLoaded', async () => {
+  const params = new URLSearchParams(location.search);
+  if (params.has('token')) {
+    params.delete('token');
+    const q = params.toString();
+    history.replaceState(null, '', location.pathname + (q ? '?' + q : '') + location.hash);
+  }
   applyDom(document);
   applyOnline();
   const probe = base => fetch(base + '/api/hello', { credentials: 'omit', signal: AbortSignal.timeout(5000) })

@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Windows;
@@ -8,14 +9,13 @@ using System.Windows.Threading;
 
 namespace AgentOrchestrator;
 
-// The phone app over Tailscale: WebServer on 127.0.0.1, published at https://<this PC's MagicDNS name>/ by `tailscale serve`.
-// Settings > Connections' switch keeps WebAppOn, the user's choice: it stays on while Tailscale is not ready (the state line says
-// why) and the app starts once it is, at the next launch or toggle. It starts at launch when on; Quit (OnClosing) stops it and
-// turns Serve off. The owner's login and the tailnet's suffix come from `tailscale status`, read at start and every 5 minutes.
+// Local loopback web remote (127.0.0.1 only, protected by a per-session random token; Tailscale Serve / phone access is disabled).
+// To control this PC from a second home PC, forward the loopback port over an SSH tunnel (e.g. ssh -L 8790:127.0.0.1:8790 user@pc).
 public partial class MainWindow
 {
     private WebServer? _webApp;
-    private Tailscale.State? _webTailnet; // the status the running server answers by
+    private Tailscale.State? _webTailnet; // used only in --webapp-dev / --webapp-smoke
+    private string? _webLocalToken; // per-session secret token in real loopback-only runtime
     private string? _webFailure; // why it is not running although on, until the switch is clicked again
     private bool _webStarting;
     private readonly DispatcherTimer _webTimer = new() { Interval = TimeSpan.FromMinutes(5) };
@@ -83,15 +83,14 @@ public partial class MainWindow
         catch (JsonException) { return default; }
     }
 
-    internal string? WebAppAddress => _webApp is not null && _webTailnet is { } t ? $"https://{t.DnsName}/" : null; // null while off
+    internal string? WebAppAddress =>
+        _webApp is { Port: { } port } && _webLocalToken is { Length: > 0 } token ? $"http://127.0.0.1:{port}/?token={token}"
+        : _webApp is not null && _webTailnet is { } t ? $"https://{t.DnsName}/"
+        : null; // null while off
 
-    private static async Task<(bool Ok, string Output)> ServeOnTailnet(int? port, CancellationToken ct)
-    {
-        if (port is { } p)
-            return await Tailscale.ServeAsync(p, ct);
-        await Tailscale.ServeOffAsync(ct);
-        return (true, "");
-    }
+    // Phone / Tailscale Serve publishing is hard-blocked in normal execution for security.
+    private static Task<(bool Ok, string Output)> ServeOnTailnet(int? port, CancellationToken ct) =>
+        Task.FromResult(port is null ? (true, "") : (false, "Phone access (tailscale serve) is disabled for security."));
 
     private void ArmWebRetry()
     {
@@ -182,8 +181,19 @@ public partial class MainWindow
         return true;
     }
 
-    // Only the app's normal start (App.xaml.cs sets LaunchStartsWebApp there) turns the phone app on at launch: the test and tool
-    // modes use the real profile and must never run `tailscale serve`.
+    // One-time migration: anyone upgrading from legacy Tailscale WebAppOn=true starts off by default until they opt in to local loopback remote.
+    internal void EnsureLocalWebMigration()
+    {
+        if (_settings.WebAppLocalMigrated)
+            return;
+        _settings.WebAppOn = false;
+        _settings.WebAppLocalMigrated = true;
+        _settings.Save();
+        RefreshWebApp();
+    }
+
+    // Only the app's normal start (App.xaml.cs sets LaunchStartsWebApp there) turns the remote on at launch: the test and tool
+    // modes use the real profile and never auto-start it.
     internal bool LaunchStartsWebApp;
 
     internal void StartWebAppAtLaunch()
@@ -194,7 +204,8 @@ public partial class MainWindow
 
     private Task<bool>? _webStart; // the start in flight, which Stop waits for
 
-    // Idempotent. False when Tailscale is not ready, no port is free or Serve refused; _webFailure says which.
+    // Idempotent. In real runtime (_webServe == ServeOnTailnet), starts strictly on 127.0.0.1 with a random per-session token
+    // and never touches Tailscale Serve. Under --webapp-smoke, _webServe is swapped to run the smoke assertions.
     internal Task<bool> StartWebAppAsync() => _webStarting ? _webStart! : _webStart = StartWebAppCore();
 
     private async Task<bool> StartWebAppCore()
@@ -206,6 +217,24 @@ public partial class MainWindow
         RefreshWebApp();
         try
         {
+            if (_webServe == ServeOnTailnet)
+            {
+                var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+                var server = new WebServer(() => null, () => null, WebApi) { LocalToken = token };
+                if (!server.Start(_settings.WebAppPort))
+                {
+                    _webFailure = $"no free port from {_settings.WebAppPort}";
+                    return false;
+                }
+                _webTailnet = null;
+                _webLocalToken = token;
+                _webApp = server;
+                _webRetry.Stop();
+                _webStatePoll.Start();
+                Log($"Local web remote (127.0.0.1 only, token-protected): http://127.0.0.1:{server.Port}/");
+                return true;
+            }
+
             var status = await _webStatus();
             if (Tailscale.WebAppProblem(status, Tailscale.Exe is not null) is { } why)
             {
@@ -214,32 +243,33 @@ public partial class MainWindow
                 return false;
             }
             _webTailnet = status;
-            var server = new WebServer(() => _webTailnet?.Login, () => _webTailnet?.OwnerOrigins, WebApi);
-            if (!server.Start(_settings.WebAppPort))
+            _webLocalToken = null;
+            var smokeServer = new WebServer(() => _webTailnet?.Login, () => _webTailnet?.OwnerOrigins, WebApi);
+            if (!smokeServer.Start(_settings.WebAppPort))
             {
                 _webFailure = $"no free port from {_settings.WebAppPort}";
                 return false;
             }
-            var (served, output) = await _webServe(server.Port, CancellationToken.None);
+            var (served, output) = await _webServe(smokeServer.Port, CancellationToken.None);
             if (!served)
             {
-                server.Stop();
+                smokeServer.Stop();
                 _webFailure = Tailscale.ServeFailure(output) is { Length: > 0 } line ? $"tailscale serve: {line}" : "tailscale serve did not publish it";
                 _webFailureUrl = Tailscale.ServeEnableUrl(output);
                 return false;
             }
-            _webApp = server;
+            _webApp = smokeServer;
             _webRetry.Stop();
             _webTimer.Start();
             _webStatePoll.Start();
-            Log($"Phone app: {WebAppAddress} serves http://127.0.0.1:{server.Port}/");
+            Log($"Phone app: {WebAppAddress} serves http://127.0.0.1:{smokeServer.Port}/");
             return true;
         }
         finally
         {
             if (_webFailure is not null)
             {
-                Log($"Phone app: {_webFailure}");
+                Log($"Web remote: {_webFailure}");
                 if (retry && _settings.WebAppOn)
                     ArmWebRetry();
                 else
@@ -261,6 +291,7 @@ public partial class MainWindow
         _webTimer.Stop();
         _webStatePoll.Stop();
         _webStates.Clear();
+        _webLocalToken = null;
         if (_webApp is null)
             return;
         _webApp.Stop(); // ends the open event streams, which unsubscribes them
@@ -534,7 +565,7 @@ public partial class MainWindow
 
     private object WebHello() => new
     {
-        pc = Environment.MachineName, dnsName = _webTailnet?.DnsName ?? "", user = _webTailnet?.Login ?? "",
+        pc = Environment.MachineName, dnsName = _webTailnet?.DnsName ?? "", user = _webLocalToken is not null ? Environment.UserName : _webTailnet?.Login ?? "",
         version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "", shell = WebServer.Shell,
     };
 
@@ -661,10 +692,21 @@ public partial class MainWindow
         WebAppFixText.Visibility = !_webStarting && _webApp is null && _webFailureUrl is not null ? Visibility.Visible : Visibility.Collapsed;
         var address = WebAppAddress;
         WebAppOnlinePanel.Visibility = address is null ? Visibility.Collapsed : Visibility.Visible;
-        if (address is not null && WebAppAddressBox.Text != address)
+        if (_webLocalToken is not null)
         {
-            WebAppAddressBox.Text = address;
-            WebAppQrImage.Source = QrCode(address);
+            WebAppQrImage.Visibility = Visibility.Collapsed;
+            WebAppQrImage.Source = null;
+            if (address is not null && WebAppAddressBox.Text != address)
+                WebAppAddressBox.Text = address;
+        }
+        else if (address is not null)
+        {
+            WebAppQrImage.Visibility = Visibility.Visible;
+            if (WebAppAddressBox.Text != address)
+            {
+                WebAppAddressBox.Text = address;
+                WebAppQrImage.Source = QrCode(address);
+            }
         }
     }
 

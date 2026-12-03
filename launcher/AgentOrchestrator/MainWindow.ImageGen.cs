@@ -109,6 +109,8 @@ public partial class MainWindow
 
     private string RowName(int index) => index >= 0 && index < _imgRows.Count && !_imgRows[index].IsRecipe ? _imgRows[index].Key : ImageChoice(index).Recipe.Name;
 
+    private string? _imgBuiltLang;
+
     private void OpenImages()
     {
         CloseRemoteApi();
@@ -116,8 +118,11 @@ public partial class MainWindow
         CloseModelSettings();
         CloseSkills();
         ScanImageFolder();
-        if (ImagesView.Children.Count == 0)
+        if (ImagesView.Children.Count == 0 || (!ImageBusy && _imgBuiltLang != Loc.Shared.Current))
+        {
+            ImagesView.Children.Clear();
             BuildImagesPage();
+        }
         RefreshImageRuntime();
         RefreshImageRecipes();
         RefreshGallery();
@@ -147,6 +152,7 @@ public partial class MainWindow
     // takes what the gallery leaves.
     private void BuildImagesPage()
     {
+        _imgBuiltLang = Loc.Shared.Current;
         TextBlock Muted(string text, double size = 12)
         {
             var t = new TextBlock { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
@@ -1238,6 +1244,8 @@ public partial class MainWindow
 
     private void RefreshImageRuntime()
     {
+        if (_imgRuntimeText is null || _imgRuntimeButton is null || _imgVramHint is null)
+            return;
         string[] version;
         try { version = File.ReadAllLines(Path.Combine(ImageGen.RuntimeFolder, "version.txt")); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { version = []; }
@@ -1287,6 +1295,8 @@ public partial class MainWindow
 
     private void RefreshImageRecipes()
     {
+        if (_imgRecipe is null || _imgFolderText is null)
+            return;
         var index = _imgRecipe.SelectedIndex;
         _imgApplying = true;
         string Gb(long b) => $"{b / (double)(1L << 30):0.0} GB";
@@ -1304,7 +1314,8 @@ public partial class MainWindow
                     Visibility = row.Files.Count == 0 && missing > 0 && i != index ? Visibility.Collapsed : Visibility.Visible,
                 };
             }).ToList();
-        _imgRecipe.SelectedIndex = Math.Clamp(index, 0, _imgRecipe.Items.Count - 1);
+        if (_imgRecipe.Items.Count > 0)
+            _imgRecipe.SelectedIndex = Math.Clamp(index, 0, _imgRecipe.Items.Count - 1);
         _imgFolderText.Text = _imgLocal.Count == 0 && ImageGen.Recipes.All(r => Missing(r, "") > 0) ? Loc.T("images.no_models_get_hub")
             : _imgLocal.Count == 0 ? Loc.T("images.folder_empty_in", ImageModelsFolder)
             : _imgLocal.Count == 1 ? Loc.T("images.folder_count_in_one", ImageModelsFolder)
@@ -1318,6 +1329,8 @@ public partial class MainWindow
     // this PC (ImageGen.QuantEntries); the entry it runs selected.
     private void RefreshImageQuant()
     {
+        if (_imgRecipe is null || _imgQuant is null)
+            return;
         RefreshImageParts();
         var at = _imgRecipe.SelectedIndex;
         _imgQuant.Visibility = at >= 0 && at < _imgRows.Count ? Visibility.Visible : Visibility.Collapsed;
@@ -1353,6 +1366,8 @@ public partial class MainWindow
     // (ImageGen.Choices), shown only with more than one; the one it runs with (the pick while it is still there) selected.
     private void RefreshImageParts()
     {
+        if (_imgRecipe is null || _imgEncoder is null || _imgLoraPick is null)
+            return;
         var (recipe, local) = ImageChoice(_imgRecipe.SelectedIndex);
         var run = recipe.Turbo(TurboOn(recipe));
         var paths = ImageGen.Paths(run, local, _imgFolderFiles, ImageGen.ModelsRoot, _settings.ImageParts.GetValueOrDefault(recipe.Id));

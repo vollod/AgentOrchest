@@ -62,7 +62,7 @@ public partial class MainWindow
             return circle;
         }
         circle.SetResourceReference(Shape.FillProperty, "Accent");
-        var initial = new TextBlock { Text = ProfileName[..1].ToUpperInvariant(), FontSize = size * 0.45, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White,
+        var initial = new TextBlock { Text = (ProfileName.Length > 0 ? ProfileName[..1] : "?").ToUpperInvariant(), FontSize = size * 0.45, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         return new Grid { Width = size, Height = size, Children = { circle, initial } };
     }

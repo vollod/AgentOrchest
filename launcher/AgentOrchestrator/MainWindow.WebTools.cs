@@ -237,8 +237,16 @@ public partial class MainWindow
     private static List<KeySpec>? WebKeys(string keys)
     {
         var chords = BrowserInputLogic.Chords(keys);
-        var specs = chords.Select(BrowserInputLogic.ParseKeys).ToList();
-        return chords.Length is 0 or > 30 || specs.Any(s => s is null) ? null : specs!;
+        if (chords.Length is 0 or > 30)
+            return null;
+        var specs = new List<KeySpec>(chords.Length);
+        foreach (var chord in chords)
+        {
+            if (BrowserInputLogic.ParseKeys(chord) is not { } spec)
+                return null;
+            specs.Add(spec);
+        }
+        return specs;
     }
 
     // tap {x, y}: a left click at the last shot's pixel, mapped to CSS pixels as the model's click is. A native list only takes focus

@@ -147,7 +147,7 @@ if (typeof document !== 'undefined') {
       const mine = pc;
       let blob = null;
       try {
-        const res = await fetch(api.base + '/api/browser/shot', { credentials: 'omit', cache: 'no-store' });
+        const res = await fetch(api.base + '/api/browser/shot', { credentials: 'same-origin', cache: 'no-store' });
         if (res.ok) blob = await res.blob();
       } catch { /* the state poll reports a lost PC */ }
       loading = false;

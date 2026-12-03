@@ -334,10 +334,11 @@ internal sealed class AppSettings
     public List<string> RemoteFavorites { get; set; } = new(); // the Remote API page's starred models, "<service id>|<model id>", in the order starred
     public Dictionary<string, double> LoadSeconds { get; set; } = new(); // how long Load models last took per role: its bar's pace
     public List<string> LocalFavorites { get; set; } = new(); // local models starred in Model Settings' model list (their labels), in the order starred
-    // The phone app over Tailscale (WebServer.cs, MainWindow.WebApp.cs): its server on 127.0.0.1:WebAppPort (the next free port
-    // when taken), published on the tailnet by `tailscale serve`. On: the user's choice, kept while Tailscale is not ready.
+    // Loopback-only local web remote (WebServer.cs, MainWindow.WebApp.cs): binds strictly to 127.0.0.1:WebAppPort
+    // with a per-session secret token; Tailscale Serve / phone access is disabled. WebAppLocalMigrated resets legacy Tailscale WebAppOn once.
     public bool WebAppOn { get; set; }
     public int WebAppPort { get; set; } = 8790;
+    public bool WebAppLocalMigrated { get; set; }
     // Ponytail (prompts/ponytail.txt) added after every model's system prompt: "" (off), lite, full or ultra (/ponytail).
     public string Ponytail { get; set; } = "";
     // Settings > Voice: the microphone dictation listens to, by its Windows name (Speech.DeviceNumber); "" = the Windows default.

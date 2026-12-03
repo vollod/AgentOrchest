@@ -36,9 +36,15 @@ internal sealed class WebServer
 
     internal TimeSpan KeepAlive { get; set; } = TimeSpan.FromSeconds(15); // an event stream's ping event (PingFrame), when nothing else was sent
 
+    private const string LocalCookieName = "ao_local_token";
+
     // --webapp-dev only (dev, never the app's own server): the login a request without Tailscale-User-Login is taken to have;
     // only this PC's connections reach Handle at all.
     internal string? DevLogin { get; init; }
+
+    // Loopback-only mode (127.0.0.1 + SSH tunnel): when set, every request requires this secret token (header, cookie, or ?token=
+    // on GET / to issue an HttpOnly SameSite=Strict session cookie) and Tailscale headers are ignored.
+    internal string? LocalToken { get; init; }
 
     // `ownerLogin`: the PC's Tailscale login; `ownerOrigins`: https://<DnsName> of this PC and the owner's other PCs
     // (Tailscale.State.OwnerOrigins), which may call the API and whose pictures the page may show. Both are asked on every
@@ -119,11 +125,17 @@ internal sealed class WebServer
                 return;
             }
             var query = request.QueryString.AllKeys.OfType<string>().ToDictionary(k => k, k => request.QueryString[k] ?? "");
-            // identity first: a non-owner's body is never read (Handle answers it 403 without one)
+            // identity first: an unauthorized caller's body is never read (Handle answers 403 without one)
             var login = request.Headers["Tailscale-User-Login"] ?? DevLogin;
-            var body = path.StartsWith("/api/") && IsOwner(login, _owner()) ? await ReadBody(request) : [];
+            var headerToken = request.Headers["X-Local-Token"] ?? ExtractBearer(request.Headers["Authorization"]);
+            var cookieToken = request.Cookies[LocalCookieName]?.Value;
+            var authorized = LocalToken is not null
+                ? IsLocalAuthorized(LocalToken, query.GetValueOrDefault("token"), headerToken, cookieToken)
+                : IsOwner(login, _owner());
+            var body = path.StartsWith("/api/") && authorized ? await ReadBody(request) : [];
             var r = await Handle(request.HttpMethod, path, login, query, body, request.ContentType ?? "",
-                request.Headers["Origin"], request.Headers["Sec-Fetch-Site"], request.Headers["Host"], request.Headers["X-File-Name"], request.Headers["Accept"]);
+                request.Headers["Origin"], request.Headers["Sec-Fetch-Site"], request.Headers["Host"], request.Headers["X-File-Name"], request.Headers["Accept"],
+                headerToken, cookieToken);
             if (r is EventStream stream)
             {
                 using (stream.Life)
@@ -203,24 +215,37 @@ internal sealed class WebServer
     // `login`: the request's Tailscale-User-Login; `body`: null when it was over the limit.
     // `origin`, `fetchSite`, `host`, `accept`: the request's Origin, Sec-Fetch-Site, Host and Accept headers.
     public async Task<Response> Handle(string method, string path, string? login, IReadOnlyDictionary<string, string> query, byte[]? body, string contentType,
-        string? origin = null, string? fetchSite = null, string? host = null, string? fileName = null, string? accept = null)
+        string? origin = null, string? fetchSite = null, string? host = null, string? fileName = null, string? accept = null,
+        string? headerToken = null, string? cookieToken = null)
     {
-        // A browser opening the page while signed out of Tailscale (or as someone else) gets signedout.html's instructions
-        // with the 403: a static page, no data; anything else gets the plain 403, whose SignedOut tells the page to reload (and so
-        // get signedout.html), which no other 403 says.
-        if (!IsOwner(login, _owner()))
+        var queryToken = query.GetValueOrDefault("token");
+        if (LocalToken is { } expectedToken)
+        {
+            if (!IsLocalAuthorized(expectedToken, queryToken, headerToken, cookieToken))
+            {
+                return method == "GET" && path == "/" && accept?.Contains("text/html", StringComparison.OrdinalIgnoreCase) == true
+                    ? new Response(403, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(LocalTokenRequiredHtml))
+                    : Json(403, new { error = "TokenRequired" });
+            }
+        }
+        else if (!IsOwner(login, _owner()))
+        {
+            // A browser opening the page while signed out of Tailscale (or as someone else) gets signedout.html's instructions
+            // with the 403: a static page, no data; anything else gets the plain 403, whose SignedOut tells the page to reload (and so
+            // get signedout.html), which no other 403 says.
             return method == "GET" && path == "/" && accept?.Contains("text/html", StringComparison.OrdinalIgnoreCase) == true
                 ? Embedded(403, Asset("/signedout.html")!.Value) : Json(403, new { error = "SignedOut" });
+        }
         if (method == "OPTIONS")
             return new Response(204, "text/plain", []);
         if (path.StartsWith("/api/"))
         {
             // Serve adds the owner's login to whatever the owner's device sends, so a page on another site could call the
             // API as the owner (CSRF): only this page and the user's other PCs may; tools that send no Origin still can.
-            // --webapp-dev's page is plain http on 127.0.0.1, so there (only) its own http origin is this page too.
-            var known = origin is not null && (string.Equals(origin, "https://" + host, StringComparison.OrdinalIgnoreCase) || AllowedOrigin(origin, _origins() ?? []) is not null ||
-                DevLogin is not null && string.Equals(origin, "http://" + host, StringComparison.OrdinalIgnoreCase));
-            if (!known && (fetchSite == "cross-site" || origin is not null && method is not ("GET" or "HEAD")))
+            // In loopback/dev modes, only exact http://<host> matches same-origin.
+            var known = origin is not null && (LocalToken is null && (string.Equals(origin, "https://" + host, StringComparison.OrdinalIgnoreCase) || AllowedOrigin(origin, _origins() ?? []) is not null) ||
+                (DevLogin is not null || LocalToken is not null) && host is not null && string.Equals(origin, "http://" + host, StringComparison.OrdinalIgnoreCase));
+            if (!known && (fetchSite == "cross-site" || origin is not null && (LocalToken is not null || method is not ("GET" or "HEAD"))))
                 return Json(403, new { error = "Cross-site request refused" });
             if (body is null)
                 return Json(413, new { error = path == "/api/upload" ? "The file is over 25 MB" : "Too large (25 MB at most)" });
@@ -235,8 +260,44 @@ internal sealed class WebServer
             return Json(404, new { error = "Not found" });
         if (method != "GET")
             return Json(405, new { error = "Method not allowed" });
-        return Embedded(200, (resource, type));
+        var page = Embedded(200, (resource, type));
+        if (LocalToken is { } tok && path == "/" && TokenMatches(queryToken, tok))
+            return page with { Headers = new Dictionary<string, string>
+            {
+                ["Set-Cookie"] = $"{LocalCookieName}={tok}; HttpOnly; SameSite=Strict; Path=/",
+                ["Cache-Control"] = "no-store",
+            } };
+        return page;
     }
+
+    internal static bool IsLocalAuthorized(string expectedToken, string? queryToken, string? headerToken, string? cookieToken) =>
+        TokenMatches(headerToken, expectedToken) || TokenMatches(cookieToken, expectedToken) || TokenMatches(queryToken, expectedToken);
+
+    internal static bool TokenMatches(string? provided, string? expected)
+    {
+        if (string.IsNullOrEmpty(provided) || string.IsNullOrEmpty(expected))
+            return false;
+        var a = Encoding.UTF8.GetBytes(provided);
+        var b = Encoding.UTF8.GetBytes(expected);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    private static string? ExtractBearer(string? authHeader) =>
+        authHeader is not null && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+            ? authHeader["Bearer ".Length..].Trim()
+            : null;
+
+    private const string LocalTokenRequiredHtml = """
+        <!doctype html>
+        <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Token required · Agent Orchestrator</title></head>
+        <body style="margin:0;min-height:100vh;background:#1E1E1E;color:#F9F9F9;font:15px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;justify-content:center">
+          <main style="max-width:400px;margin:24px;padding:24px;background:#303030;border:1px solid #3B3B3B;border-radius:20px">
+            <h1 style="margin:0 0 8px;font-size:20px;font-weight:600">Agent Orchestrator</h1>
+            <p style="margin:0 0 12px;color:#9A9A9A">Remote phone/Tailscale access is disabled for security. This interface listens on <code>127.0.0.1</code> only and requires the active session token.</p>
+            <p style="margin:0;color:#C8C8C8">Copy the session URL from <b>Settings → Connections</b> on the host PC (and forward the port over an SSH tunnel if connecting from another PC).</p>
+          </main>
+        </body></html>
+        """;
 
     private static Response Embedded(int status, (string Resource, string Type) asset)
     {
@@ -381,5 +442,17 @@ internal sealed class WebServer
         var failing = new WebServer(() => "me@x.com", () => null, (_, _, _, _, _, _) => throw new InvalidOperationException("boom"));
         Check(failing.Handle("GET", "/api/x", "me@x.com", new Dictionary<string, string>(), [], "").GetAwaiter().GetResult() is { Status: 500 } boom &&
             Encoding.UTF8.GetString(boom.Body).Contains("boom"), "an API exception: 500");
+
+        // LocalToken loopback mode: Tailscale headers ignored, secret token required everywhere, ?token= sets HttpOnly SameSite=Strict cookie.
+        var local = new WebServer(() => "me@x.com", () => null, (_, _, _, _, _, _) => Task.FromResult((200, (object)new { ok = true }))) { LocalToken = "secret-abc" };
+        Check(local.Handle("GET", "/", "me@x.com", new Dictionary<string, string>(), [], "", accept: browser).GetAwaiter().GetResult().Status == 403, "local token required on GET /");
+        Check(local.Handle("GET", "/api/hello", "me@x.com", new Dictionary<string, string>(), [], "").GetAwaiter().GetResult().Status == 403, "local token required on API");
+        var tokPage = local.Handle("GET", "/", null, new Dictionary<string, string> { ["token"] = "secret-abc" }, [], "", accept: browser).GetAwaiter().GetResult();
+        Check(tokPage.Status == 200 && tokPage.Headers is { } h && h.TryGetValue("Set-Cookie", out var sc) && sc.Contains("ao_local_token=secret-abc") && sc.Contains("HttpOnly") && sc.Contains("SameSite=Strict"),
+            "local token query sets HttpOnly cookie");
+        Check(local.Handle("POST", "/api/send", null, new Dictionary<string, string>(), [], "", origin: "http://127.0.0.1:8790", fetchSite: "same-origin", host: "127.0.0.1:8790", cookieToken: "secret-abc").GetAwaiter().GetResult().Status == 200,
+            "local token cookie + same-origin allowed");
+        Check(local.Handle("GET", "/api/hello", null, new Dictionary<string, string>(), [], "", origin: "https://evil.com", fetchSite: "cross-site", host: "127.0.0.1:8790", headerToken: "secret-abc").GetAwaiter().GetResult().Status == 403,
+            "local token blocks cross-site origin even with header token");
     }
 }

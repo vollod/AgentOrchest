@@ -660,6 +660,8 @@ public partial class MainWindow
                 return Fail("primary models with no primary PC were not 404");
 
             custom = (await Send("/api/workers/add", "{}")).Body?["role"]?.ToString();
+            if (string.IsNullOrEmpty(custom))
+                return Fail("add worker returned no role");
             var w = "/api/worker/" + custom;
             // the key variable is never the phone's: a new custom address is refused, the same one keeps the worker's
             var fresh = await Send(w + "/remote", """{"service":"custom","baseUrl":"http://127.0.0.1:9/v1","model":"stub-model","keyEnv":"SMOKE_PHONE_KEY"}""");

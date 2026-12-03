@@ -137,7 +137,7 @@ if (typeof document !== 'undefined') {
   async function speakOne(body, signal) {
     let res;
     try {
-      res = await fetch(api.base + '/api/speak', { method: 'POST', credentials: 'omit', signal,
+      res = await fetch(api.base + '/api/speak', { method: 'POST', credentials: 'same-origin', signal,
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     } catch (err) { if (err?.name === 'AbortError') throw err; throw Object.assign(new Error(t('err.unreachable')), { status: 0 }); }
     if (!res.ok) {

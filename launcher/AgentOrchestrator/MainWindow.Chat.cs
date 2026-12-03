@@ -1312,7 +1312,7 @@ public partial class MainWindow
             if (!stopped && problem is null)
             {
                 if (reply.Final is null)
-                    SetChatFinal(answer);
+                    SetChatFinal(answer!);
                 callAnswer = answer;
                 if (_pendingUser is { } user) // a turn without a user message stays out of the history: roles must alternate
                 {
