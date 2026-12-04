@@ -127,7 +127,7 @@ internal static class ClipTools
         var long20 = Prepare(Tone(30, 0.3f), 3, 25);
         Check(long20.problem is null && long20.clip.Length <= MaxSeconds * Rate, "at most 20 s");
         Check(Prepare(Tone(4.9, 0.3f), 0, 20).problem?.Contains("at least 5 s") == true, "shorter than 5 s refused");
-        Check(Prepare([.. Quiet(1), .. Tone(4, 0.3f), .. Quiet(1)], 0, 20).problem?.Contains("without the silence") == true, "5 s only with its silence refused");
+        Check(Prepare([.. Quiet(1), .. Tone(4, 0.3f), .. Quiet(1)], 0, 20).problem?.Contains("trimmed selection") == true, "5 s only with its silence refused");
         Check(Prepare(Tone(8, 0.001f), 0, 20).problem?.Contains("silent") == true, "near-silent refused");
         Check(Prepare([.. Tone(8, 0.3f), .. Quiet(10)], 10, 8).problem?.Contains("silent") == true, "the selection, not the whole audio");
         var spiky = Tone(6, 0.05f);
@@ -662,7 +662,7 @@ public partial class MainWindow
             File.WriteAllText(junk, "not audio");
             var count = _settings.ChatterboxVoices.Count;
             var tooShort = await LoadChatterboxFile(shortWav);
-            if (tooShort is null || !tooShort.Contains("at least 5 s") || _cbEditor.Visibility == Visibility.Visible)
+            if (tooShort is null || !tooShort.Contains("at least 5 seconds") || _cbEditor.Visibility == Visibility.Visible)
                 return Fail($"a 3 s file was not refused: {tooShort}");
             var unreadable = await LoadChatterboxFile(junk);
             if (unreadable is null || !unreadable.StartsWith("Couldn't read"))

@@ -408,7 +408,7 @@ public partial class MainWindow
             SelectSearchRow(0);
             Press(Key.Enter);
             (_chatBusy, _turn) = (busy, turn);
-            if (!Toasted("Wait for the reply or run to finish") || SearchOverlay.Visibility != Visibility.Visible)
+            if (!Toasted(Loc.T("workers.wait_busy")) || SearchOverlay.Visibility != Visibility.Visible)
                 return Fail("a refused open");
             Press(Key.Down);
             Press(Key.Enter);

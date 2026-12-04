@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -62,10 +63,10 @@ internal sealed class RoleCard : INotifyPropertyChanged
     public string Status { get => _status; set => Set(ref _status, value); }
     public string TokensPerSec { get => _tps; private set => Set(ref _tps, value); }
     public bool IsActive { get => _isActive; set => Set(ref _isActive, value); }
-    public string TurnTotal => (_bankedPrompt + _bankedCompletion + _livePrompt + _liveCompletion).ToString("N0");
-    public string TurnDetail => Loc.T("card.turn_detail", (_bankedPrompt + _livePrompt).ToString("N0"), (_bankedCompletion + _liveCompletion).ToString("N0"));
+    public string TurnTotal => (_bankedPrompt + _bankedCompletion + _livePrompt + _liveCompletion).ToString("N0", CultureInfo.InvariantCulture);
+    public string TurnDetail => Loc.T("card.turn_detail", (_bankedPrompt + _livePrompt).ToString("N0", CultureInfo.InvariantCulture), (_bankedCompletion + _liveCompletion).ToString("N0", CultureInfo.InvariantCulture));
     // Tokens this worker used in the last completed task ("—" before one completes); unchanged while the next task runs.
-    public string TaskTokens => _taskTokens?.ToString("N0") ?? "—";
+    public string TaskTokens => _taskTokens?.ToString("N0", CultureInfo.InvariantCulture) ?? "—";
     // Compact forms for the worker tab (1.5k, 2M); the full numbers are in its tooltip.
     public string TaskTokensShort => _taskTokens is { } t ? Compact(t) : "—";
     public string TurnTotalShort => Compact(_bankedPrompt + _bankedCompletion + _livePrompt + _liveCompletion);
@@ -144,7 +145,7 @@ internal sealed class RoleCard : INotifyPropertyChanged
         if (decodeTps > 0)
             TokensPerSec = FormatRate(decodeTps.Value);
         else if (promptTps > 0)
-            TokensPerSec = Loc.T("card.prompt_rate", promptTps.Value.ToString("N0"));
+            TokensPerSec = Loc.T("card.prompt_rate", promptTps.Value.ToString("N0", CultureInfo.InvariantCulture));
         NotifyTotals();
     }
 
@@ -173,7 +174,7 @@ internal sealed class RoleCard : INotifyPropertyChanged
         NotifyTotals();
     }
 
-    private static string FormatRate(double d) => Loc.T("common.tok_s", d >= 10 ? d.ToString("0.0") : d.ToString("0.00"));
+    private static string FormatRate(double d) => Loc.T("common.tok_s", d >= 10 ? d.ToString("0.0", CultureInfo.InvariantCulture) : d.ToString("0.00", CultureInfo.InvariantCulture));
 
     private void NotifyTotals()
     {

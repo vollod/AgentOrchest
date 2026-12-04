@@ -1797,7 +1797,7 @@ public partial class MainWindow
             if (!HubKey(Key.Enter, false) || _hubSelected?.Id != Tiny || SmokeFind<StackPanel>(_hubDetail, p => p.Tag as string == "HubDetail:" + Tiny) is null)
                 return Fail("Enter did not show the row");
             await _hubDetailTask;
-            if (Text("HubNoReadme") != "No README" || _hubVariant?.Label != "Q8_0" || Chips() != "HubTag:text-generation")
+            if (Text("HubNoReadme") != "No README available." || _hubVariant?.Label != "Q8_0" || Chips() != "HubTag:text-generation")
                 return Fail($"Tiny: README {Text("HubNoReadme")}, weights {_hubVariant?.Label}, chips {Chips()}");
 
             // another row selected while the first one's weights are still loading: only the new model shows, even when the
@@ -1816,7 +1816,7 @@ public partial class MainWindow
             await stale;
             await Task.Delay(100);
             if (_hubSelected?.Id != Tiny || SmokeFind<StackPanel>(_hubDetail, p => p.Tag as string == "HubDetail:" + Tiny) is null || _hubVariant?.Label != "Q8_0" ||
-                Text("HubWeightsLabel") != "Q8_0" || _hubSha != "tinysha" || Chips() != "HubTag:text-generation" || Text("HubNoReadme") != "No README")
+                Text("HubWeightsLabel") != "Q8_0" || _hubSha != "tinysha" || Chips() != "HubTag:text-generation" || Text("HubNoReadme") != "No README available.")
                 return Fail($"a stale load showed: {_hubSelected?.Id}, weights {_hubVariant?.Label} {Text("HubWeightsLabel")}, sha {_hubSha}, chips {Chips()}");
 
             // a typo finds its model (the query's variants asked in turn); no match says so; the clear button
@@ -1922,7 +1922,7 @@ public partial class MainWindow
                 string[] want = sort.Id == "latest" ? [Url("", "latest"), Url("", "trending")] : [Url("", sort.Id)];
                 if (!fake.Seen.Order().SequenceEqual(want.Order()) || Rows() != $"{Qwen}, {Tiny}" && Rows() != $"{Tiny}, {Qwen}")
                     return Fail($"{sort.Label}: asked [{string.Join(", ", fake.Seen)}], rows [{Rows()}]");
-                if (Find<TextBlock>("HubSortLabel")?.Text != $"↑↓  {sort.Label}  ▾" || AppSettings.Load().HubSort != sort.Id ||
+                if (Find<TextBlock>("HubSortLabel")?.Text != $"↑↓  {HubSortName(sort.Id, sort.Label)}  ▾" || AppSettings.Load().HubSort != sort.Id ||
                     BuildHubSortMenu(this).Items.OfType<MenuItem>().Where(i => i.IsChecked).Select(i => i.Tag as string).SingleOrDefault() != "hubsort:" + sort.Id)
                     return Fail($"{sort.Label}: label, check mark or saved sort");
             }
@@ -2041,7 +2041,7 @@ public partial class MainWindow
             // another row keeps the strip; a second download is refused; back on Mini the pill is there
             await Show(Tiny);
             SmokeClick(Find<Button>("HubDownload")!);
-            if (_hubStrip.Visibility != Visibility.Visible || _hubDl?.Repo != Mini || !ToastsOf("A download is running").Any())
+            if (_hubStrip.Visibility != Visibility.Visible || _hubDl?.Repo != Mini || !ToastsOf("A download is running — wait for it to finish or cancel it first.").Any())
                 return Fail($"another row while downloading: strip {_hubStrip.Visibility}, download {_hubDl?.Repo}");
             await Show(Mini);
             if (Find<Border>("HubDownloadPill") is null)

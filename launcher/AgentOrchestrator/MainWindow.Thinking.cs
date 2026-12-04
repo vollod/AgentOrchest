@@ -51,6 +51,12 @@ public partial class MainWindow
 
     private const string RunOutput = "run-output"; // a project run's OutputPanel (each run's stays in the Code conversation)
 
+    private static bool IsResponseLabel(string label) =>
+        string.Equals(label, Loc.T("block.response"), StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(label, Loc.T("block.final_response"), StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(label, "RESPONSE", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(label, "FINAL RESPONSE", StringComparison.OrdinalIgnoreCase);
+
     // A project run's working steps: its THINKING and TOOL sections and live stats lines; not its responses, nor the
     // block still streaming (it folds once it ends, so no text goes out of sight mid-stream).
     private bool IsRunWork(UIElement e)
@@ -58,7 +64,9 @@ public partial class MainWindow
         if (e == _stream?.Expander)
             return false;
         return e is TextBlock { Tag: "stats" } ||
-               e is Expander { Tag: not WorkGroup, Header: StackPanel header } && header.Children[0] is TextBlock { Text: not ("RESPONSE" or "FINAL RESPONSE") };
+               e is Expander { Tag: not WorkGroup, Header: StackPanel header } &&
+               header.Children[0] is TextBlock { Text: var label } &&
+               !IsResponseLabel(label);
     }
 
     // The muted line that says the context was compacted. Not a working step (no "stats" tag): it shows with View thinking off too.
@@ -154,9 +162,9 @@ public partial class MainWindow
         {
             var texts = (step.Header as StackPanel)?.Children.OfType<TextBlock>().ToList() ?? [];
             var kind = texts.FirstOrDefault()?.Text ?? "";
-            if (kind == "TOOL") // a run's tool section: its preview starts with the tool's name
+            if (string.Equals(kind, Loc.T("block.tool"), StringComparison.OrdinalIgnoreCase) || string.Equals(kind, "TOOL", StringComparison.OrdinalIgnoreCase)) // a run's tool section: its preview starts with the tool's name
                 kind = texts.ElementAtOrDefault(1)?.Text.Split(' ')[0] ?? "";
-            var key = kind.StartsWith("THINKING", StringComparison.OrdinalIgnoreCase) ? "thought" : kind.ToLowerInvariant() switch
+            var key = (kind.StartsWith(Loc.T("block.thinking"), StringComparison.OrdinalIgnoreCase) || kind.StartsWith("THINKING", StringComparison.OrdinalIgnoreCase)) ? "thought" : kind.ToLowerInvariant() switch
             {
                 "read" or "read_file" => "read",
                 "search_files" or "grep" or "find" or "list_files" or "ls" => "searched",
@@ -263,7 +271,7 @@ public partial class MainWindow
             if (raw.Text != "```html\n<p class=\"a\">hi</p>\n<b>x" || sections[0].IsExpanded)
                 return Fail("code so far: " + raw.Text);
             var preview = HeaderPreview(sections[0]).Text;
-            if (!preview.Contains("characters"))
+            if (!preview.Contains("chars"))
                 return Fail("preview: " + preview);
             _settings.ViewThinking = false;
             RegroupAll();
@@ -345,7 +353,7 @@ public partial class MainWindow
                 """{"e":"delta","role":"reviewer","kind":"text","text":"Looks right."}""",
                 """{"e":"done","role":"reviewer","final":false}""");
             var rows = Rows(first);
-            var responses = first.Children.OfType<Expander>().Where(x => Text(x, 0) is "RESPONSE" or "FINAL RESPONSE").ToList();
+            var responses = first.Children.OfType<Expander>().Where(x => IsResponseLabel(Text(x, 0))).ToList();
             var headers = first.Children.OfType<TextBlock>().Where(t => t.Tag is null).ToList();
             var work = first.Children.OfType<UIElement>().Where(IsRunWork).ToList();
             if (rows.Count != 2 || Text(rows[0], 1) != "1 thought · read 1 file · ran 1 command" || Text(rows[1], 1) != "1 thought" ||

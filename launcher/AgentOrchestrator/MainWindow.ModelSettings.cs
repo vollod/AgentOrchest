@@ -1831,7 +1831,7 @@ public partial class MainWindow
                 return Fail("Single chat dropdown");
             if (await Open(ChatTargetChip) != reviewer || !reviewer.IsSelected)
                 return Fail("Single chat Options…");
-            if (Dropdown(CodeTargetChip) is not ["Options…", "Lead*"] || (string)CodeTargetChip.Content != "Lead  ▾" ||
+            if (Dropdown(CodeTargetChip) is not ["Options…", "Lead*"] || (string)CodeTargetChip.Content != "Lead" ||
                 await Open(CodeTargetChip) != planner || CodeTargetChip.ToolTip as string != leadTip)
                 return Fail("Code Options…");
             SelectWorker(reviewer);
@@ -2088,7 +2088,7 @@ public partial class MainWindow
             OnClosing(this, closing);
             if (!closing.Cancel || asked[^1] != "Unsaved changes" || !_workerDirty())
                 return Fail("closing with an unsaved edit");
-            if (SaveWorkerEditsFirst() || asked[^1] != "Save changes" || !_workerDirty() || !File.ReadAllBytes(config).SequenceEqual(bytes))
+            if (SaveWorkerEditsFirst() || asked[^1] != "Unsaved changes" || !_workerDirty() || !File.ReadAllBytes(config).SequenceEqual(bytes))
                 return Fail("a start with an unsaved edit: Cancel");
             // A project changed behind the tab: Save writes neither config and shows the current project's settings.
             _projectPath = "";
@@ -2130,11 +2130,11 @@ public partial class MainWindow
             RefreshChatInput();
             await Task.Delay(400);
             var top = (Grid)CodeStop.Parent;
-            if (CodeBusyText.Parent != top || CodeBusyText.Visibility != Visibility.Visible || !CodeBusyText.Text.StartsWith("Replying…") || CodeStop.Visibility != Visibility.Visible ||
+            if (CodeBusyText.Parent != top || CodeBusyText.Visibility != Visibility.Visible || CodeBusyText.Text != "Replying" || CodeStop.Visibility != Visibility.Visible ||
                 Grid.GetColumn(CodeBusyText) != Grid.GetColumn(CodeMic) - 1 || Grid.GetColumn(CodeMic) != Grid.GetColumn(CodeStop) - 1 || // the busy text, the mic, then Stop Grid.GetRow(CodeBusyText) != 0 ||
                 CodeBusyText.TranslatePoint(new Point(CodeBusyText.ActualWidth, 0), top).X > CodeStop.TranslatePoint(new Point(0, 0), top).X ||
                 (CodeInput.Text.Length == 0) != (CodeHint.Visibility == Visibility.Visible) || !CodeHint.Text.StartsWith("Enter interrupts") ||
-                ChatBusyText.Text.Contains("Replying")) // the other conversation is only locked
+                ChatBusyText.Text != "Replying in a Code chat") // the other conversation is only locked
                 return false;
             snap("36-ui-tweaks", null);
             _chatBusy = false;
@@ -2708,7 +2708,7 @@ public partial class MainWindow
             await Idle();
             Rows().First(r => r.Tag as string == "Heretic 2  ·  X-9B-heretic.").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             if (!await Until(() => Model().SelectedItem is ComboBoxItem { Tag: ModelChoice { File: var f } } && f == heretic && SmokeField("temperature").Text == "0.12") ||
-                ToastsOf("X-9B-heretic. is not on this computer").Count > 0)
+                ToastsOf("Model “X-9B-heretic.” from that preset is not on this PC.").Count > 0)
                 return Fail("apply another model's preset whose file is here");
             SmokeClick(SmokeButton("Save"));
             await Idle();

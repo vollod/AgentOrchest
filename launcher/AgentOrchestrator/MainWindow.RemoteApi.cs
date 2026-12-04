@@ -1431,7 +1431,7 @@ public partial class MainWindow
                 }
                 return null;
             }
-            if (HintOff(("RemoteSearch", "Search models")) is { } searchOff)
+            if (HintOff(("RemoteSearch", "Search remote models…")) is { } searchOff)
                 return Fail(searchOff);
             Find<TextBox>("RemoteSearch").Text = "qwen";
             if (Find<StackPanel>("RemoteModels").Children is not { Count: 1 } found || ((RemoteCatalog.ModelEntry)((ToggleButton)found[0]).Tag).Id != "qwen/qwen3-coder" ||
@@ -1462,7 +1462,7 @@ public partial class MainWindow
             string[] wantRows = ["Untagged|—|<$0.0001|$0|—|—|—|—|", "Relace|fp4|$0.0285|$0.0923|$0.0285|—|—|93.3|", "OpenInference|fp4|$0.03|$0.22|$0.02|0.45|86|100|",
                 "GMICloud|fp8|$0.06|$0.44|—|—|—|99.5|", "Mystery|—|—|—|—|—|—|—|✓"];
             if (Find<StackPanel>("RemoteProviders").Visibility != Visibility.Visible ||
-                Heads(head) != "|Provider|Quant.|In $/M|Out $/M|Cache $/M|Latency|tok/s|Uptime|Vision" ||
+                Heads(head) != "|Provider|Quant|In / 1M|Out / 1M|Cache|Latency|Tok/s|Uptime|Vision" ||
                 !Rows().SequenceEqual(wantRows))
                 return Fail($"the providers table: {string.Join(" / ", Rows())}");
             // The privacy shields (from the model's providers page): Relace private, GMICloud logs, OpenInference trains, the others none.
@@ -1573,7 +1573,7 @@ public partial class MainWindow
             if (Cheapest() is not { IsVisible: true, IsChecked: false } || !Find<TextBox>("RemoteMaxInput").IsVisible || !Find<TextBox>("RemoteMaxOutput").IsVisible ||
                 FloorSwitch() is not { IsVisible: true, IsEnabled: true, IsChecked: false } || Find<TextBlock>("RemoteCheapestNow").Text != "Cheapest now: in <$0.0001 / out $0")
                 return Fail($"the price controls for OpenRouter, cheapest now \"{Find<TextBlock>("RemoteCheapestNow").Text}\"");
-            if (HintOff(("RemoteMaxInput", "Max in $/M"), ("RemoteMaxOutput", "Max out $/M")) is { } maxOff)
+            if (HintOff(("RemoteMaxInput", "Max in ($/1M)"), ("RemoteMaxOutput", "Max out ($/1M)")) is { } maxOff)
                 return Fail(maxOff);
             // narrow, the price row wraps: nothing past the providers' edge
             var priceRow = Find<WrapPanel>("RemotePriceRow");
@@ -1838,8 +1838,8 @@ public partial class MainWindow
             before = fake.Seen.Count;
             Type("RemoteKeyEnv", KeyA); // on its way to AO_SMOKE_KEY_AB, say
             await Loaded();
-            if (fake.Seen.Count != before || Find<TextBlock>("RemoteKeyStatus") is not { Text: "✓ Key set", ToolTip: string tip } || tip != $"{KeyB} is set in your environment.")
-                return Fail($"a half-typed key variable asked [{Asked(before)}], status \"{Find<TextBlock>("RemoteKeyStatus").Text}\"");
+            if (fake.Seen.Count != before || Find<TextBlock>("RemoteKeyStatus") is not { Text: "✓ Key set", ToolTip: string tip } || tip != Loc.T("remote.key_tip.set", KeyB))
+                return Fail($"a half-typed key variable asked [{Asked(before)}], status \"{Find<TextBlock>("RemoteKeyStatus").Text}\", tip \"{Find<TextBlock>("RemoteKeyStatus").ToolTip}\"");
             Find<TextBox>("RemoteKeyEnv").Text = KeyB;
             if (Find<TextBox>("RemoteModelManual").IsVisible) // the server listed its models: picked, not typed
                 return Fail("the manual model id box shows beside a model list");

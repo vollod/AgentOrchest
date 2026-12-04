@@ -151,7 +151,7 @@ public partial class MainWindow
                 || bottom.Children.IndexOf(row) >= bottom.Children.IndexOf(profile) || bottom.Children.IndexOf(CallPanel) >= bottom.Children.IndexOf(row))
                 return Fail("the call button is not right above the profile row, or the visualizer not above it");
             RefreshCallButton();
-            if (CallReady(out var why) || CallButton.IsEnabled || CallButton.ToolTip as string != why || !why.Contains("Settings > Voice"))
+            if (CallReady(out var why) || CallButton.IsEnabled || CallButton.ToolTip as string != why || !why.Contains("Settings › Voice"))
                 return Fail($"without the models: enabled {CallButton.IsEnabled}, tooltip {CallButton.ToolTip}");
             _dictationFeed = f => feed = f;
             var heard = "Hello there";
@@ -201,13 +201,13 @@ public partial class MainWindow
             await Task.Delay(400);
             if (!InCall || CallPanel.Visibility != Visibility.Visible || Math.Abs(CallPanel.ActualHeight - CallPanelHeight) > 1 || CallPanel.Opacity < 0.99
                 || Math.Abs(CallVisual.ActualWidth - 185) > 1 || CallVisual.RenderCount < frames + 5 || CallStateText.Text != "Listening…"
-                || (string)CallButton.Tag != "on" || CallGlyph.Text != "" || CallMuteButton.Visibility != Visibility.Visible || CallButton.ToolTip as string != "End the call")
+                || (string)CallButton.Tag != "on" || CallGlyph.Text != "" || CallMuteButton.Visibility != Visibility.Visible || CallButton.ToolTip as string != "End call")
                 return Fail($"in a call: panel {CallPanel.Visibility} {CallPanel.ActualHeight:0}/{CallPanel.Opacity:0.00}, visualizer {CallVisual.ActualWidth:0} px, "
                     + $"{CallVisual.RenderCount - frames} frames, state \"{CallStateText.Text}\", tag {CallButton.Tag}");
             // a reply: Thinking, then Speaking; Space interrupts it
             reply = "Quick one. Slow sentence here. Never said.";
             await Task.Run(Phrase);
-            if (!await Until(() => CallNow == CallState.Speaking && CallStateText.Text == "Speaking" && CallVisual.State == CallState.Speaking))
+            if (!await Until(() => CallNow == CallState.Speaking && CallStateText.Text == "Speaking…" && CallVisual.State == CallState.Speaking))
                 return Fail($"speaking: {CallNow}, \"{CallStateText.Text}\"");
             Keyboard.ClearFocus();
             var space = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(this)!, 0, Key.Space) { RoutedEvent = Keyboard.PreviewKeyDownEvent };
@@ -266,7 +266,7 @@ public partial class MainWindow
             if (_interruption is not null || CallNow != CallState.Thinking)
                 return Fail($"noise interrupted the turn: {_interruption?.Text}, {CallNow}");
             await Task.Run(Phrase);
-            if (!await Until(() => _interruption is not null) || _interruption is not { Text: "Hello there", Call: true } || CallNow != CallState.Thinking || ToastsOf("Wait for the reply to finish").Count != 0)
+            if (!await Until(() => _interruption is not null) || _interruption is not { Text: "Hello there", Call: true } || CallNow != CallState.Thinking || ToastsOf("Wait for the current reply to finish before starting a call.").Count != 0)
                 return Fail($"a phrase while thinking did not interrupt: {_interruption}, {CallNow}");
             heard = "and more";
             await Task.Run(Phrase);
@@ -363,7 +363,7 @@ public partial class MainWindow
             StartCall();
             var mic = _callMic = new NAudio.Wave.WaveInEvent(); // never started: no device is opened
             MicrophoneStopped(mic, new InvalidOperationException("unplugged"));
-            if (InCall || ToastsOf("The microphone stopped").Count == 0)
+            if (InCall || ToastsOf("Microphone capture stopped unexpectedly.").Count == 0)
                 return Fail("the microphone failing did not end the call");
             return true;
         }

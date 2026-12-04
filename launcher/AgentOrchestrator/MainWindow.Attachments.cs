@@ -436,7 +436,7 @@ public partial class MainWindow
                 return Fail($"{_codeAttachments.Count} attached");
             var menu = PlusMenu(CodePlus, _code);
             if (menu.Style != (Style)FindResource(typeof(ContextMenu)) || menu.Placement != PlacementMode.Top ||
-                menu.Items.OfType<MenuItem>().Select(i => (string)i.Header).SequenceEqual(["Add files or photos", "Add folder"]) is false)
+                menu.Items.OfType<MenuItem>().Select(i => (string)i.Header).SequenceEqual(["Add files or photos…", "Add folder…"]) is false)
                 return Fail("the + menu");
             // Reviewer (the composer's chip): saved, and sent with the next Code request (off: not)
             var reviewing = _settings.ReviewEveryTurn;

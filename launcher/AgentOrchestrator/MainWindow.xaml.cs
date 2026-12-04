@@ -1274,7 +1274,7 @@ public partial class MainWindow : Window
             string Order() => string.Join(",", _cards.Where(c => !c.Hidden).Select(c => c.Title));
             string? RunMode() => (string?)JsonNode.Parse(RunRequest(@"Y:\smoke"))!["workflow"];
             if (_settings.WorkflowMode != "dual" || WorkflowDualRadio.IsChecked != true || !implementer.Hidden || reviewer.Hidden || main.Hidden || TabShown(implementer) ||
-                Shown(implementer) || ListedWorkers(_chat).Contains(implementer) || !Shown(reviewer) || !Shown(main) || main.Covers != "Planner · Implementer" || Plus() is not ["Custom worker…"] ||
+                Shown(implementer) || ListedWorkers(_chat).Contains(implementer) || !Shown(reviewer) || !Shown(main) || main.Covers != "Planner · Implementer" || Plus() is not ["+ Custom worker…"] ||
                 Order() != "LEAD,VOICE,REVIEWER" || RunMode() != "dual")
                 return Fail();
             // The groups: the Target agent track's line before the first helper shown (REVIEWER), none before LEAD or VOICE
@@ -1288,12 +1288,12 @@ public partial class MainWindow : Window
             var chatPlus = Plus();
             _settings.ChatCards = chatCards;
             ShowView();
-            if (chatDefault != "LEAD,VOICE,REVIEWER" || chatPlus is not ["Custom worker…"] || Order() != "LEAD,VOICE,REVIEWER")
+            if (chatDefault != "LEAD,VOICE,REVIEWER" || chatPlus is not ["+ Custom worker…"] || Order() != "LEAD,VOICE,REVIEWER")
                 return Fail();
             foreach (var json in new[] { """{"e":"delta","role":"implementer","kind":"text","text":"tok "}""", """{"e":"usage","role":"implementer","prompt":7,"completion":3,"tps":21}""" })
                 _lines.Enqueue(LauncherLogic.EventPrefix + json);
             DrainLines();
-            if (!main.IsActive || implementer.IsActive || _activeRole != "planner" || main.TokensPerSec != "21.0 tok/s" || !main.TurnDetail.Contains("↑ 7 prompt") ||
+            if (!main.IsActive || implementer.IsActive || _activeRole != "planner" || main.TokensPerSec != "21.0 tok/s" || !main.TurnDetail.Contains("Prompt: 7") ||
                 implementer.TokensPerSec != "—" || main.Covers != "Planner · Implementer")
                 return Fail();
             main.ClearLive();
@@ -1351,7 +1351,7 @@ public partial class MainWindow : Window
         _lines.Enqueue(LauncherLogic.EventPrefix + """{"e":"resume","id":"T0","round":1}""");
         DrainLines();
         await Settle();
-        if (!_transcript.ToString().Contains("[RESUMED  T0] Continuing at review round 2") || _llamaPorts.GetValueOrDefault("planner") != 51234)
+        if (!_transcript.ToString().Contains("[RESUMED  T0] Round 2") || _llamaPorts.GetValueOrDefault("planner") != 51234)
             return Fail();
         _llamaPorts.Clear();
 
@@ -1383,8 +1383,8 @@ public partial class MainWindow : Window
         await Settle();
         if (expanders.Any(x => x.IsExpanded))
             return Fail();
-        var tool = SectionText(expanders.First(x => ((TextBlock)((StackPanel)x.Header).Children[0]).Text == "TOOL"));
-        if (!(tool.StartsWith("TOOL") && tool.Contains("ARGUMENTS") && tool.Contains("a.js") && tool.Contains("RESULT") && tool.EndsWith("OK")))
+        var tool = SectionText(expanders.First(x => ((TextBlock)((StackPanel)x.Header).Children[0]).Text == "Tool"));
+        if (!(tool.StartsWith("Tool") && tool.Contains("Arguments") && tool.Contains("a.js") && tool.Contains("Result") && tool.EndsWith("OK")))
             return Fail();
         // The run's output is part of the Code conversation, not a separate view.
         ShowView();
@@ -1413,7 +1413,7 @@ public partial class MainWindow : Window
         // The engine unloads a model to make room for another (Several models at once): a toast says so.
         _lines.Enqueue(LauncherLogic.EventPrefix + """{"e":"unloading","role":"planner","model":"Old-Model","port":8899}""");
         DrainLines();
-        if (!Toasted("Unloading Old-Model to make room"))
+        if (!Toasted("Unloading Old-Model to make room…"))
             return Fail();
         // Live token stats: deltas alone drive the count and rate until the call's usage event gives the exact numbers.
         var live = CardFor("implementer");
@@ -1426,11 +1426,11 @@ public partial class MainWindow : Window
             DrainLines();
             await Task.Delay(40);
         }
-        if (live.LiveCompletion != 40 || live.TokensPerSec == "—" || !live.TurnDetail.Contains("40 generated"))
+        if (live.LiveCompletion != 40 || live.TokensPerSec == "—" || !live.TurnDetail.Contains("Reply: 40"))
             return Fail();
         _lines.Enqueue(LauncherLogic.EventPrefix + """{"e":"usage","role":"implementer","prompt":123,"completion":77,"tps":42}""");
         DrainLines();
-        if (live.LiveCompletion != 0 || !live.TurnDetail.Contains("123 prompt") || !live.TurnDetail.Contains("77 generated") || live.TokensPerSec != "42.0 tok/s")
+        if (live.LiveCompletion != 0 || !live.TurnDetail.Contains("Prompt: 123") || !live.TurnDetail.Contains("Reply: 77") || live.TokensPerSec != "42.0 tok/s")
             return Fail();
         // Task counters: TASK TOKENS commit on task_end (usage only, no live estimates) and hold through the next
         // task; TASK TIME freezes at task_end and restarts at task_start; TURN TIME restarts per role and freezes on stop.
@@ -1618,7 +1618,7 @@ public partial class MainWindow : Window
                     if (Directory.Exists(path)) Directory.Delete(path, recursive: true); else File.Delete(path);
                 }
                 ProjectPath = restartProject;
-                if (CodeStartButton.Content as string != "Restart Project")
+                if (CodeStartButton.Content as string != "Restart project")
                     return Fail();
                 await Settle();
                 Snap("15b-restart-button");
@@ -1646,7 +1646,7 @@ public partial class MainWindow : Window
                     Directory.GetFileSystemEntries(restartProject).Select(Path.GetFileName).Order(StringComparer.OrdinalIgnoreCase).SequenceEqual(
                         LauncherLogic.ProjectFiles.Append(".git").Order(StringComparer.OrdinalIgnoreCase)) is false ||
                     File.ReadAllText(Path.Combine(restartProject, "STATE.md")) != File.ReadAllText(Path.Combine(_workflowRoot!, "STATE.md")) ||
-                    CodeStartButton.Content as string != "Start Task")
+                    CodeStartButton.Content as string != "Start project")
                     return Fail();
                 // The template folder is refused before anything is asked or recycled.
                 var asked = false;
@@ -1786,7 +1786,7 @@ public partial class MainWindow : Window
 
             PickChatWorker("reviewer");
             // No Single / Multi toggles any more: Chat messages one worker, which may delegate.
-            if ((string)ChatTargetChip.Content != "To: Reviewer  ▾" || FindName("ChatSingleToggle") is not null || FindName("ChatMultiToggle") is not null ||
+            if ((string)ChatTargetChip.Content != "To Reviewer" || FindName("ChatSingleToggle") is not null || FindName("ChatMultiToggle") is not null ||
                 FindName("CodeSingleToggle") is not null || FindName("CodeMultiToggle") is not null)
                 return Fail();
             string Ev(string json) => LauncherLogic.EventPrefix + json;
@@ -1818,7 +1818,7 @@ public partial class MainWindow : Window
                 Ev("""{"e":"done","role":"reviewer","final":true}"""),
                 Ev("""{"e":"usage","role":"reviewer","prompt":321,"completion":45,"tps":30}"""),
             }, "Final reviewed reply") || _chatHistory.Count != 2 ||
-                !reviewer.TurnDetail.Contains("321 prompt") || !reviewer.TurnDetail.Contains("45 generated") || OutputPanel.Children.Count != outputCount ||
+                !reviewer.TurnDetail.Contains("Prompt: 321") || !reviewer.TurnDetail.Contains("Reply: 45") || OutputPanel.Children.Count != outputCount ||
                 _reply!.Content.Children.OfType<Expander>().Count() != 1)
                 return Fail();
             await Settle();
@@ -1840,7 +1840,7 @@ public partial class MainWindow : Window
             };
             string SectionTitle(Expander e) => ((TextBlock)((StackPanel)e.Header).Children[0]).Text;
             if (!await Turn("Build it", delegated, "Reviewed result") || _chatHistory.Count != 4 || OutputPanel.Children.Count != outputCount ||
-                _reply!.Content.Children.OfType<Expander>().Select(SectionTitle).SequenceEqual(new[] { "THINKING  ·  IMPLEMENTER", "IMPLEMENTER" }) is false ||
+                _reply!.Content.Children.OfType<Expander>().Select(SectionTitle).SequenceEqual(new[] { "Thinking  ·  IMPLEMENTER", "IMPLEMENTER" }) is false ||
                 _reply.Content.Children.OfType<TextBlock>().Any(t => t.Text == "FINAL ANSWER") ||
                 _reply.Content.Children.OfType<Border>().Count(b => b.Tag as string == "model-switch-rule") != 2) // reviewer -> implementer -> reviewer
                 return Fail();
@@ -1881,12 +1881,12 @@ public partial class MainWindow : Window
             File.WriteAllText(effortConfig, effortRoot.ToJsonString());
             var effortMenu = BuildEffortMenu(CodeEffortChip);
             var levels = effortMenu.Items.OfType<MenuItem>().ToList();
-            if (effortMenu.Placement != PlacementMode.Top || levels.Select(i => i.Header as string ?? (string)i.Tag).SequenceEqual(new[] { "Default", "Off (no thinking)", "Low", "Medium", "High", "Max" }) is false ||
-                levels[0].IsChecked is false || (string)ChatEffortChip.Content != "Effort: Default  ▾")
+            if (effortMenu.Placement != PlacementMode.Top || levels.Select(i => i.Header as string ?? (string)i.Tag).SequenceEqual(new[] { "Default", "Off", "Low", "Medium", "High", "Max" }) is false ||
+                levels[0].IsChecked is false || (string)ChatEffortChip.Content != "Effort: Default")
                 return Fail();
             levels[4].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            if (_settings.ChatEffort != "high" || AppSettings.Load().ChatEffort != "high" || (string)ChatEffortChip.Content != "Effort: High  ▾" ||
-                (string)CodeEffortChip.Content != "Effort: High  ▾" || !BuildEffortMenu(ChatEffortChip).Items.OfType<MenuItem>().ElementAt(4).IsChecked)
+            if (_settings.ChatEffort != "high" || AppSettings.Load().ChatEffort != "high" || (string)ChatEffortChip.Content != "Effort: High" ||
+                (string)CodeEffortChip.Content != "Effort: High" || !BuildEffortMenu(ChatEffortChip).Items.OfType<MenuItem>().ElementAt(4).IsChecked)
                 return Fail();
             string SentEffort(string role) =>
                 (string)JsonNode.Parse(LauncherLogic.BuildChatRequest(role, [new("user", "x")], effort: EffortFor(CardFor(role))))!["effort"]!;
@@ -2203,7 +2203,7 @@ public partial class MainWindow : Window
                 return Fail();
             _lines.Enqueue(Ev("""{"e":"unloading","role":"implementer","model":"Chat-Old-Model","port":8899}"""));
             DrainLines();
-            if (!Toasted("Unloading Chat-Old-Model to make room"))
+            if (!Toasted("Unloading Chat-Old-Model to make room…"))
                 return Fail();
             _lines.Enqueue(Delta("implementer", "text", "Looking"));
             _lines.Enqueue(Ev("""{"e":"tool","role":"implementer","name":"read_file","args":"{\"path\":\"src/a.js\"}","result":"OK"}"""));
@@ -2254,7 +2254,7 @@ public partial class MainWindow : Window
             bool NoMode(string action) => JsonNode.Parse(CodeRequest(action, "planner", action == "chat" ? "Fix it" : null, @"Y:\app"))!["mode"] is null;
             PickWorker(_code, "implementer");
             RefreshChatTarget();
-            if (CodeTarget()?.Role != "planner" || (string)CodeTargetChip.Content != "Lead  ▾" ||
+            if (CodeTarget()?.Role != "planner" || (string)CodeTargetChip.Content != "Lead" ||
                 !NoMode("chat") || !NoMode("write_project") || ListedWorkers(_code).Count != 0 || CodePlus.Visibility != Visibility.Visible)
                 return Fail();
             // New conversation (the "Main" preset applies), extra folders through the Add / × buttons, save, resume, Start new.
@@ -2385,7 +2385,7 @@ public partial class MainWindow : Window
                 _settings.SkillsOff = [];
                 _code.History.Clear();
                 _code.History.AddRange(keptHistory);
-                if (EmptyState() != "Add a PROJECT.md to start the project|Collapsed|Visible|Visible|Visible|False" || !ToolTipService.GetShowOnDisabled(CodeStartButton) ||
+                if (EmptyState() != "No PROJECT.md yet|Collapsed|Visible|Visible|Visible|False" || !ToolTipService.GetShowOnDisabled(CodeStartButton) ||
                     CodeStartButton.ToolTip as string is not { } whyOff || !whyOff.Contains("no PROJECT.md") ||
                     latestOnly || !initLater)
                     return Fail();
@@ -2402,7 +2402,7 @@ public partial class MainWindow : Window
                     return Fail();
                 // Project menu: its items; Use a PROJECT.md… copies a file in, then backs up the one it replaces.
                 string MenuItems() => string.Join("|", BuildProjectMenu().Items.OfType<MenuItem>().Select(i => i.Header + (i.IsEnabled ? "" : " (off)") + (i.IsChecked ? " (on)" : "")));
-                const string items = "Use a PROJECT.md…|Edit PROJECT.md{0}|Folders…|Stop after the first finished item{1}|Open run logs|Copy run log";
+                const string items = "Use existing PROJECT.md…|Edit PROJECT.md{0}|Extra folders…|Stop after one task{1}|Open logs folder|Copy run log";
                 var onceMark = _settings.Once ? " (on)" : "";
                 if (!CodeProjectButton.IsEnabled || MenuItems() != string.Format(items, " (off)", onceMark))
                     return Fail();
@@ -2416,7 +2416,7 @@ public partial class MainWindow : Window
                 File.WriteAllText(mdSource, "# Mine\n");
                 _projectMdPick = () => mdSource;
                 UseProjectMd();
-                const string withMd = "Start a conversation|Collapsed|Collapsed|Collapsed|Collapsed|True";
+                const string withMd = "Ready to code|Collapsed|Collapsed|Collapsed|Collapsed|True";
                 if (File.ReadAllText(mdTarget) != "# Mine\n" || MenuItems() != string.Format(items, "", onceMark) || EmptyState() != withMd ||
                     CodeStartButton.ToolTip as string != "Start or resume the project run in this folder (Ctrl+Enter)")
                     return Fail();
@@ -2429,7 +2429,7 @@ public partial class MainWindow : Window
                 // template in and opens it.
                 File.Delete(mdTarget);
                 RefreshCodeFolder();
-                if (EmptyState() != "Add a PROJECT.md to start the project|Collapsed|Visible|Visible|Visible|False")
+                if (EmptyState() != "No PROJECT.md yet|Collapsed|Visible|Visible|Visible|False")
                     return Fail();
                 string? opened = null;
                 _openProjectMd = file => opened = file;
@@ -2444,21 +2444,21 @@ public partial class MainWindow : Window
                 ProjectPath = _workflowRoot!;
                 CodeInput.Text = "Edit the templates";
                 var refused = SendCode();
-                if (!refused.IsCompleted || refused.Result || _chatBusy || _chatProcess is not null || CodeInput.Text.Length == 0 || StatusText.Text != "Choose a project folder")
+                if (!refused.IsCompleted || refused.Result || _chatBusy || _chatProcess is not null || CodeInput.Text.Length == 0 || StatusText.Text != "Choose a project folder first")
                     return Fail();
                 CodeInput.Clear();
                 // Nor does adding an extra folder start a chat there.
                 (pick, answer) = (codeExtra, "read");
                 SetStatus("Ready", "#667085");
                 AddFolder();
-                if (_codeConv is not null || CodeExtraFolders.Count != 0 || StatusText.Text != "Choose a project folder")
+                if (_codeConv is not null || CodeExtraFolders.Count != 0 || StatusText.Text != "Choose a project folder first")
                     return Fail();
                 // No folder: only Add a folder…, and Start project is off.
                 var keptFolder = _projectPath;
                 ProjectPath = "";
                 var noFolderState = EmptyState();
                 ProjectPath = keptFolder;
-                if (noFolderState != "New code conversation|Visible|Collapsed|Collapsed|Collapsed|False")
+                if (noFolderState != "Choose a folder|Visible|Collapsed|Collapsed|Collapsed|False")
                     return Fail();
 
                 // CODE's +: a conversation with no folder, whether the last folder is here or gone. It chats (--chat, no folder
@@ -2588,7 +2588,7 @@ public partial class MainWindow : Window
                 CloseCodeConversation();
                 RefreshSidebarList();
                 answer = "Renamed B";
-                ClickItem(chatB.Id, "Rename…");
+                ClickItem(chatB.Id, "Rename");
                 if (_store.Get(chatB.Id)?.Title != "Renamed B" || !SidebarList.Children.OfType<Grid>().Any(g => g.Children[0] is ToggleButton { Content: DockPanel { Children: [TextBlock { Text: "" }, TextBlock { Text: "Renamed B" }] } })) // the Code braces, then the title
                     return Fail();
                 ClickItem(chatB.Id, "Move down");
@@ -2626,10 +2626,10 @@ public partial class MainWindow : Window
                 if (Rows() != top + ",▸Smoke project,RECENTS:code,▾ARCHIVED,B")
                     return Fail();
                 _process = new Process(); // a run in another conversation leaves Delete on
-                var deleteOff = SidebarItem(chatB.Id, "Delete…").IsEnabled;
+                var deleteOff = SidebarItem(chatB.Id, "Delete").IsEnabled;
                 _process = null;
                 answer = "yes";
-                ClickItem(chatB.Id, "Delete…");
+                ClickItem(chatB.Id, "Delete");
                 if (!deleteOff || Rows() != top + ",▸Smoke project,RECENTS:code" || _store.Get(chatB.Id) is not null ||
                     File.Exists(Path.Combine(AppSettings.DataRoot, "conversations", chatB.Id + ".json")))
                     return Fail();
@@ -2699,7 +2699,7 @@ public partial class MainWindow : Window
                 // Deleting the open Code conversation opens a fresh chat, not the folder's empty Code view.
                 ClickRow(chatC.Id);
                 answer = "yes";
-                ClickItem(chatC.Id, "Delete…");
+                ClickItem(chatC.Id, "Delete");
                 if (_store.Get(chatC.Id) is not null || _codeConv is not null || NavChat.IsChecked != true || _chatConv is not null || ChatPanel.Children.Count != 0)
                     return Fail();
                 ClickRow(chatA.Id);
@@ -2783,7 +2783,7 @@ public partial class MainWindow : Window
                     return Fail();
                 SetChatFinal("Saved chat answer"); // the saved conversation below expects the original reply
                 // The context ring: empty before the first context event, then the turn's share of the window.
-                if (ChatContextRing.Tag is not null || ChatContextRing.ToolTip as string != "Context: no reply yet in this conversation")
+                if (ChatContextRing.Tag is not null || ChatContextRing.ToolTip as string != "Context breakdown appears after the first reply")
                     return Fail();
                 _lines.Enqueue(Ev("""{"e":"context","role":"reviewer","n_ctx":32000,"prompt_tokens":12000,"completion_tokens":300,"parts":{"system":1500,"tools":2000,"skills":500,"messages":6000,"tool_results":2000}}"""));
                 // The first turn's model-written title names the new chat; a later turn's title never replaces it.
@@ -3079,7 +3079,7 @@ public partial class MainWindow : Window
                 var answerLive = liveReply.Block?.Live;
                 var liveSection = liveReply.Content.Children.OfType<Expander>().SingleOrDefault();
                 if (answerLive is null || answerLive.Text != LauncherLogic.LiveLine(liveName, 40 / 0.6, 40) || liveSection is null ||
-                    ((TextBlock)((StackPanel)liveSection.Header).Children[0]).Text != "THINKING" ||
+                    ((TextBlock)((StackPanel)liveSection.Header).Children[0]).Text != "Thinking" ||
                     ((TextBox)((StackPanel)liveSection.Content).Children[0]).Text != string.Concat(Enumerable.Repeat("mull ", 35)) ||
                     liveReply.AnswerText.ToString() != string.Concat(Enumerable.Repeat("Answer ", 5)) || liveReply.Content.Children.Contains(thinkLive))
                     return Fail();
@@ -3100,7 +3100,7 @@ public partial class MainWindow : Window
                 if (_chat.Tokens != taskBefore + 6912 + 660 || _chatConv != savedChat)
                     return Fail();
                 answer = "yes";
-                ClickItem(savedChat.Id, "Delete…");
+                ClickItem(savedChat.Id, "Delete");
                 if (_chatConv is not null || ChatPanel.Children.Count != 0 || _store.Get(savedChat.Id) is not null)
                     return Fail();
 
@@ -3311,7 +3311,7 @@ public partial class MainWindow : Window
                     // row is offered (not downloaded, it runs that file)
                     SmokeFind<ComboBox>(ImagesView, c => c.Tag as string == "ImagesRecipe") is not { } recipes || recipes.Items.Count != ImageGen.Recipes.Length ||
                     Array.FindIndex(ImageGen.Recipes, r => r.Id == "moss-image-sft") is var mossAt && (recipes.Items[mossAt] as ComboBoxItem) is not { Visibility: Visibility.Visible, Content: string mossItem } ||
-                    !mossItem.StartsWith("MOSS-Image SFT") || MissingImageFiles(ImageGen.Recipes[mossAt], "").Count > 0 && !mossItem.Contains("— on this PC") ||
+                    !mossItem.StartsWith("MOSS-Image SFT") || MissingImageFiles(ImageGen.Recipes[mossAt], "").Count > 0 && !mossItem.Contains("— on this PC") && !mossItem.Contains("— Needs ") ||
                     SmokeFind<FrameworkElement>(ImagesView, e => e.Tag as string == "ImagesNegative") is not { } negative)
                     return Fail();
                 {
@@ -3881,7 +3881,7 @@ public partial class MainWindow : Window
                         (imgFake.ImagesBody, _imgBatch.SelectedIndex) = (badReply, batchIndex);
                         (before, posted) = (Pictures(), imgFake.Posted.Count);
                         await RunGenerate();
-                        if (imgFake.Posted.Count != posted + 1 || !Toasted("OpenRouter returned an unreadable reply") || Pictures().Except(before).Any() || Pictures().Length != before.Length ||
+                        if (imgFake.Posted.Count != posted + 1 || !Toasted("OpenRouter returned an unreadable reply.") || Pictures().Except(before).Any() || Pictures().Length != before.Length ||
                             SmokeFind<StackPanel>(ImagesView, p => p.Tag as string == "ImagesGallery")?.Children.Count != before.Length)
                             return Fail();
                     }
@@ -3889,11 +3889,11 @@ public partial class MainWindow : Window
                     Environment.SetEnvironmentVariable("OPENROUTER_API_KEY", null); // no key: the error names the variable, nothing is sent
                     posted = imgFake.Posted.Count;
                     await RunGenerate();
-                    if (imgFake.Posted.Count != posted || !Toasted("Missing API key for OpenRouter: set OPENROUTER_API_KEY"))
+                    if (imgFake.Posted.Count != posted || !Toasted("Set OPENROUTER_API_KEY in Remote API first."))
                         return Fail();
                     _imgPrompt.Text = " "; // no prompt: asked for, nothing sent
                     await RunGenerate();
-                    if (imgFake.Posted.Count != posted || !Toasted("Write a prompt first"))
+                    if (imgFake.Posted.Count != posted || !Toasted("Write a prompt first."))
                         return Fail();
                     _imgPrompt.Text = "a red fox";
                     _imgRemoteModel = ("", ""); // remote with no model chosen: refused, and it does not run the local model instead
@@ -4144,12 +4144,12 @@ public partial class MainWindow : Window
                 SetLanguage("ru");
                 await Settle();
                 if (_settings.Language != "ru" || Loc.Shared.Current != "ru" || (LanguageBox.SelectedItem as ComboBoxItem)?.Tag as string != "ru" ||
-                    NavChat.Content as string != Loc.DictionaryFor("ru")["sidebar.nav_chat"] || AccentLabel.Text != Loc.DictionaryFor("ru")["accent." + AccentKey])
+                    System.Windows.Automation.AutomationProperties.GetName(NavChat) != Loc.DictionaryFor("ru")["sidebar.nav_chat"] || AccentLabel.Text != Loc.DictionaryFor("ru")["accent." + AccentKey])
                     return Fail();
                 SetLanguage("en");
                 await Settle();
                 if (_settings.Language != "en" || Loc.Shared.Current != "en" || (LanguageBox.SelectedItem as ComboBoxItem)?.Tag as string != "en" ||
-                    NavChat.Content as string != "Chat" || AccentLabel.Text != AccentLabelOf(AccentKey))
+                    System.Windows.Automation.AutomationProperties.GetName(NavChat) != "Chat" || AccentLabel.Text != AccentLabelOf(AccentKey))
                     return Fail();
             }
             if (way == 1) // Esc
@@ -4176,7 +4176,7 @@ public partial class MainWindow : Window
                 Attach(_chat, Path.Combine(area, path));
             var composed = ComposeMessage(_chat, "Look");
             var request = JsonNode.Parse(LauncherLogic.BuildChatRequest("planner", [new("user", composed)], CurrentExtras() with { Images = _turnImages }))!;
-            if (plusItems is not ["Add files or photos", "Add folder"] || // the chat's Add folder works in the folder, without asking ChatAttachList.Children.Count != 3 || !ChatSend.IsEnabled && _workflowRoot is not null ||
+            if (plusItems is not ["Add files or photos…", "Add folder…"] || // the chat's Add folder works in the folder, without asking ChatAttachList.Children.Count != 3 || !ChatSend.IsEnabled && _workflowRoot is not null ||
                 !composed.StartsWith("Look" + AttachMarker) || !composed.Contains("remember the milk") || !composed.Contains("<file name=\"src/app.cs\">") ||
                 composed.Contains("junk") || composed.Contains("blob") || request["images"]!.AsArray().Count != 1 ||
                 BubbleText(composed) != "Look\n\n📎 notes.txt, photo.png, src/" || TypedText(composed) != "Look" || TypedText("Plain") != "Plain")
@@ -4213,18 +4213,33 @@ public partial class MainWindow : Window
         // Centered and wide: the ring pins its card beside the chat (saved) and the card follows the context; clicked again it
         // closes. A reply that came only as thinking shows once, as the answer.
         {
-            var (width, pinned, details) = (Width, _settings.ContextPinned, (DetailsColumn.MinWidth, DetailsColumn.Width));
+            var (width, pinned, details, sidebarCollapsed) = (Width, _settings.ContextPinned, (DetailsColumn.MinWidth, DetailsColumn.Width), _settings.SidebarCollapsed);
             Width = 2400;
-            (DetailsColumn.MinWidth, DetailsColumn.Width) = (260, new GridLength(340)); // room for the pinned card beside the chat
             _settings.ContextPinned = false;
             ShowView(chat: true);
+            await Settle(); // let SizeChanged -> FitDetailsColumn finish before pinning DetailsColumn width
+            (DetailsColumn.MinWidth, DetailsColumn.Width) = (260, new GridLength(340)); // room for the pinned card beside the chat
             await Settle();
+            if (!CanPin(false))
+            {
+                SetSidebar(true, animate: false);
+                await Settle();
+                (DetailsColumn.MinWidth, DetailsColumn.Width) = (260, new GridLength(340));
+                await Settle();
+            }
+            if (!CanPin(false))
+            {
+                (DetailsColumn.MinWidth, DetailsColumn.Width) = (0, new GridLength(0));
+                await Settle();
+            }
             ChatContextRing.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-            await Settle();
-            var shown = ChatContextPin.IsVisible && _settings.ContextPinned && ChatContextPin.Content is Border { Tag: "ContextCard" } && _overlays[false].Body.IsVisible;
+            for (var i = 0; i < 30 && (_overlays.TryGetValue(false, out var openOv) && (openOv.Body.HasAnimatedProperties || !openOv.Body.IsVisible)); i++)
+                await Task.Delay(50);
+            var shown = ChatContextPin.IsVisible && _settings.ContextPinned && ChatContextPin.Content is Border { Tag: "ContextCard" } &&
+                        _overlays.TryGetValue(false, out var cardOv) && cardOv.Body.IsVisible;
             ShowContext(false, new ContextSnapshot { Prompt = 500, Completion = 100, NCtx = 8192 });
             await Settle();
-            var follows = SmokeFind<TextBlock>(_overlays[false].Body, t => t.Text.StartsWith("600 / ")) is not null; // one card: the breakdown under its header
+            var follows = _overlays.TryGetValue(false, out var bodyOv) && SmokeFind<TextBlock>(bodyOv.Body, t => t.Text.StartsWith("600 / ")) is not null; // one card: the breakdown under its header
             bool Percent() => ChatContextRing.Content is Border { Child: DockPanel face } && face.Children.OfType<TextBlock>().Any(t => t.Tag as string == "ContextPercent" && t.Text == "7%");
             var percentOff = !Percent(); // off by default; Settings turns it on
             ContextPercentToggle.IsChecked = true;
@@ -4237,9 +4252,14 @@ public partial class MainWindow : Window
             if (!percentOff || !percentOn)
                 return Fail();
             ChatContextRing.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-            await Settle();
-            if (!shown || !follows || _overlays[false].Body.IsVisible || _settings.ContextPinned)
+            for (var i = 0; i < 30 && _overlays.TryGetValue(false, out var closeOv) && closeOv.Body.IsVisible; i++)
+                await Task.Delay(50);
+            var bodyVisible = _overlays.TryGetValue(false, out var ov) && ov.Body.IsVisible;
+            if (!shown || !follows || bodyVisible || _settings.ContextPinned)
+            {
+                Console.Error.WriteLine($"ui-smoke: context pin: shown={shown}, follows={follows}, bodyVisible={bodyVisible}, pinned={_settings.ContextPinned}, closing={ov?.Closing}, canPin={CanPin(false)}, actualW={ActualWidth:0}, chatScroll={ChatScroll.ActualWidth:0}, details={DetailsColumn.ActualWidth:0}, side={SidePane.ActualWidth:0}, center={_settings.CenterChat}");
                 return Fail();
+            }
             StartChatTurn("Hello?");
             _lines.Enqueue(LauncherLogic.EventPrefix + """{"e":"delta","role":"planner","kind":"thinking","text":"Hi there"}""");
             _lines.Enqueue(LauncherLogic.EventPrefix + """{"e":"done","role":"planner"}""");
@@ -4247,6 +4267,7 @@ public partial class MainWindow : Window
             DrainLines();
             var once = _reply!.Content.Children.OfType<Expander>().Count() == 0 && _reply.Answer?.Text == "Hi there";
             FinishChatTurn(0, false, null);
+            SetSidebar(sidebarCollapsed, animate: false);
             (Width, _settings.ContextPinned, (DetailsColumn.MinWidth, DetailsColumn.Width)) = (width, pinned, details);
             ShowContext(false, null);
             await Settle();
@@ -4331,7 +4352,7 @@ public partial class MainWindow : Window
             _settings.LinkOpen = "";
             _codeChoice = title => { askedTitle = title; return "app"; };
             OpenLink(BrowserHome + "?q=link");
-            var linked = askedTitle == "Open links" && _settings.LinkOpen == "app" && BrowserAddress.Text == BrowserHome + "?q=link" &&
+            var linked = askedTitle == "Open link" && _settings.LinkOpen == "app" && BrowserAddress.Text == BrowserHome + "?q=link" &&
                          (LinkOpenBox.SelectedItem as ComboBoxItem)?.Tag as string == "app";
             askedTitle = null;
             OpenLink(BrowserHome + "?q=again");
@@ -4484,7 +4505,7 @@ public partial class MainWindow : Window
         // The profile: usage adds to the lifetime count shown under the name, and the card opens from the sidebar with the stats.
         var lifetime = _stats.Lifetime;
         RecordUsage(1234);
-        if (_stats.Lifetime != lifetime + 1234 || !ProfileTokensText.Text.EndsWith("lifetime tokens") || !File.Exists(Path.Combine(AppSettings.DataRoot, "stats.json")))
+        if (_stats.Lifetime != lifetime + 1234 || !ProfileTokensText.Text.EndsWith(" tokens") || !File.Exists(Path.Combine(AppSettings.DataRoot, "stats.json")))
             return Fail();
         ProfileButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
         await Settle();
@@ -4520,7 +4541,7 @@ public partial class MainWindow : Window
             _codeQueue.Clear();
             AfterTurn(completed: true);
             (_settings.NotifyWhenDone, _notifyHook) = (was, null);
-            if (sent.Count != 1 || !sent[0].Contains("reply finished|"))
+            if (sent.Count != 1 || !sent[0].Contains("Reply finished|", StringComparison.OrdinalIgnoreCase))
             {
                 Console.Error.WriteLine($"ui-smoke: notifications: {string.Join(" / ", sent)}");
                 return false;
@@ -4601,7 +4622,7 @@ public partial class MainWindow : Window
                     return Fail();
                 }
                 if ((await read).Replace("\r", "") != "{\"id\":\"a1\",\"allow\":true}\n{\"id\":\"a2\",\"allow\":false}\n" ||
-                    !asked.SequenceEqual(["Allow network access?", "Allow writing in other folders?"]))
+                    !asked.SequenceEqual(["Allow network access?", "Allow file write?"]))
                     return Fail();
             }
             finally
@@ -4627,7 +4648,7 @@ public partial class MainWindow : Window
                     return Fail();
                 }
                 if ((await read).Replace("\r", "") != "{\"id\":\"s1\",\"allow\":true}\n{\"id\":\"s2\",\"allow\":true}\n{\"id\":\"s3\",\"allow\":false}\n" ||
-                    !asked.SequenceEqual(["Allow this command?", "Allow this command?"]))
+                    !asked.SequenceEqual(["Run command?", "Run command?"]))
                     return Fail();
             }
             finally
@@ -4684,7 +4705,7 @@ public partial class MainWindow : Window
             Environment.SetEnvironmentVariable("PATH", Path.Combine(AppSettings.DataRoot, "no-node"));
             _codeChoice = title => { asked.Add(title); return null; };
             await PiInstallAsync();
-            if (!asked.SequenceEqual(["Install Node.js"]) || !_log.ToString().Contains("Pi install failed: Node.js is not installed") ||
+            if (!asked.SequenceEqual(["Node.js required"]) || !_log.ToString().Contains("Pi install failed: Node.js is not installed") ||
                 File.Exists(LauncherLogic.PiCli) || !PiStatus.Text.StartsWith("Pi not installed") || !PiInstallButton.IsEnabled)
                 return Fail();
         }
@@ -4943,7 +4964,7 @@ public partial class MainWindow : Window
             return Fail();
         var replies = _chat.Panel.Children.Count;
         if (await RunTurn(_chat, "hi", "implementer", _ => "{}", LauncherLogic.BuildChatStartInfo, "Chat") ||
-            _chatBusy || _chat.Panel.Children.Count != replies || !Toasted("Download llama-server in Settings first"))
+            _chatBusy || _chat.Panel.Children.Count != replies || !Toasted("Download llama-server in Settings first."))
             return Fail();
         // A stand-in llama-server.exe that runs: a copy of ping, so its process name is llama-server.
         var ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");

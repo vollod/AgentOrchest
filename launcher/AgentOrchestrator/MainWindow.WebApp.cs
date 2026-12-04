@@ -1364,7 +1364,7 @@ public partial class MainWindow
             if (await PostJson("/api/composer", new { imageGen = new { model = other, aspect = "16:9" } }) is not (200, _) || _settings.ChatImage is not { LocalModel: "", Aspect: "16:9" } chosen ||
                 chosen.RecipeId != other || AppSettings.Load().ChatImage.RecipeId != other ||
                 ImageGen.ChatRequest(chosen, false) is not { } wide || (wide.Width, wide.Height) != ImageGen.Size("16:9", ImageGen.RecommendedLongSide, multiple) ||
-                ChatImageGenToggle.ToolTip as string != $"Image Gen: {ImageGen.Recipe(other).Name}, {wide.Width} × {wide.Height}")
+                ChatImageGenToggle.ToolTip as string != $"{ImageGen.Recipe(other).Name} · {wide.Width}×{wide.Height}")
                 return Fail($"picking {other} at 16:9: {JsonSerializer.Serialize(_settings.ChatImage)}, tip {ChatImageGenToggle.ToolTip}");
             if (await PostJson("/api/composer", new { imageGen = new { width = 1000 } }) is not (200, _) || ImageGen.ChatRequest(_settings.ChatImage, false) is not { } typed ||
                 (typed.Width, typed.Height) != (ImageGen.Pick(1000, 0, multiple), ImageGen.Linked(ImageGen.Pick(1000, 0, multiple), "16:9", true, multiple)) || _settings.ChatImage.Aspect != "16:9")
