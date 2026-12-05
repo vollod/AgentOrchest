@@ -33,6 +33,11 @@
     <EmbeddedResource Include="Terminal\addon-fit.js" LogicalName="addon-fit.js" />
     <!-- UI localization dictionaries (Localization.cs): en.json, ru.json -->
     <EmbeddedResource Include="Locales\*.json" LogicalName="Locales/%(Filename)%(Extension)" />
+    <!-- Workflow templates, config.json, prompts, skills, and pi bridge -->
+    <None Update="Workflow\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />

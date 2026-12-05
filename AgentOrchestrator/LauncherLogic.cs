@@ -21,10 +21,13 @@ internal static class LauncherLogic
             var directory = new DirectoryInfo(start);
             for (var depth = 0; directory is not null && depth < 8; depth++, directory = directory.Parent)
             {
-                if ((Directory.Exists(Path.Combine(directory.FullName, "prompts")) ||
-                     File.Exists(Path.Combine(directory.FullName, "orchestrator.py"))) &&
-                    File.Exists(Path.Combine(directory.FullName, "config.json")))
-                    return directory.FullName;
+                foreach (var candidate in new[] { directory.FullName, Path.Combine(directory.FullName, "Workflow") })
+                {
+                    if ((Directory.Exists(Path.Combine(candidate, "prompts")) ||
+                         File.Exists(Path.Combine(candidate, "orchestrator.py"))) &&
+                        File.Exists(Path.Combine(candidate, "config.json")))
+                        return candidate;
+                }
             }
         }
 

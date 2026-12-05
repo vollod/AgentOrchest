@@ -1,0 +1,68 @@
+# Visual Studio / Rider / VS Code
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.userprefs
+*.slnx
+
+# .NET build & publish outputs
+bin/
+obj/
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+bld/
+dist/
+publish/
+[Ll]og/
+[Ll]ogs/
+
+# Test results & NuGet packages
+TestResults/
+*.trx
+*.coverage
+*.nupkg
+*.snupkg
+packages/
+.nuget/
+
+# WebView2 & Node/Frontend caches
+*.WebView2/
+node_modules/
+
+# Python (Workflow helpers / pi / scripts)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Secrets, local keys, models & runtime files
+api_key.txt
+**/api_key.txt
+.env
+.env.local
+*.gguf
+*.onnx
+*.lnk
+
+# AI scratch & temporary artifacts
+.claude/
+.scratch/
+project_dump.txt
+
+# Local runtime & OS artifacts
+*.log
+*.tmp
+Thumbs.db
+Desktop.ini
+.DS_Store
