@@ -46,6 +46,11 @@ internal sealed class WebServer
     // on GET / to issue an HttpOnly SameSite=Strict session cookie) and Tailscale headers are ignored.
     internal string? LocalToken { get; init; }
 
+    // Optional OpenAI-compatible router (/v1/models, /v1/chat/completions, /v1/unload, /v1/images/generations).
+    internal Func<HttpListenerContext, Task>? OpenAiRoute { get; init; }
+    internal Func<string?>? OpenAiKey { get; init; }
+    internal Func<bool>? OpenAiRequireKey { get; init; }
+
     // `ownerLogin`: the PC's Tailscale login; `ownerOrigins`: https://<DnsName> of this PC and the owner's other PCs
     // (Tailscale.State.OwnerOrigins), which may call the API and whose pictures the page may show. Both are asked on every
     // request: null while Tailscale is not known.
@@ -127,8 +132,42 @@ internal sealed class WebServer
             var query = request.QueryString.AllKeys.OfType<string>().ToDictionary(k => k, k => request.QueryString[k] ?? "");
             // identity first: an unauthorized caller's body is never read (Handle answers 403 without one)
             var login = request.Headers["Tailscale-User-Login"] ?? DevLogin;
-            var headerToken = request.Headers["X-Local-Token"] ?? ExtractBearer(request.Headers["Authorization"]);
+            var rawAuth = request.Headers["Authorization"];
+            var headerToken = request.Headers["X-Local-Token"] ?? ExtractBearer(rawAuth);
             var cookieToken = request.Cookies[LocalCookieName]?.Value;
+
+            if (OpenAiRoute is { } openAi && path.StartsWith("/v1/", StringComparison.Ordinal))
+            {
+                if (Port is { } boundPort && !LocalApi.HostAllowed(request.Headers["Host"], boundPort))
+                {
+                    await WriteBytes(response, 403, "application/json", LocalApi.Error("Only this PC's programs may call /v1"));
+                    return;
+                }
+                if (request.Headers["Origin"] is not null || string.Equals(request.Headers["Sec-Fetch-Site"], "cross-site", StringComparison.OrdinalIgnoreCase))
+                {
+                    await WriteBytes(response, 403, "application/json", LocalApi.Error("Cross-site request refused"));
+                    return;
+                }
+                if (request.HttpMethod == "OPTIONS")
+                {
+                    response.StatusCode = 204;
+                    return;
+                }
+                var mustRequireKey = OpenAiRequireKey?.Invoke() ?? true;
+                var openAiAuthed = !mustRequireKey ||
+                    LocalApi.KeyMatches(rawAuth, OpenAiKey?.Invoke() ?? "") ||
+                    (LocalToken is not null
+                        ? IsLocalAuthorized(LocalToken, query.GetValueOrDefault("token"), headerToken, cookieToken)
+                        : IsOwner(login, _owner()));
+                if (!openAiAuthed)
+                {
+                    await WriteBytes(response, 401, "application/json", LocalApi.Error("Wrong or missing API key"));
+                    return;
+                }
+                await openAi(context);
+                return;
+            }
+
             var authorized = LocalToken is not null
                 ? IsLocalAuthorized(LocalToken, query.GetValueOrDefault("token"), headerToken, cookieToken)
                 : IsOwner(login, _owner());
@@ -286,6 +325,14 @@ internal sealed class WebServer
         authHeader is not null && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
             ? authHeader["Bearer ".Length..].Trim()
             : null;
+
+    private static async Task WriteBytes(HttpListenerResponse response, int status, string contentType, byte[] body)
+    {
+        response.StatusCode = status;
+        response.ContentType = contentType;
+        response.ContentLength64 = body.Length;
+        await response.OutputStream.WriteAsync(body);
+    }
 
     private const string LocalTokenRequiredHtml = """
         <!doctype html>
@@ -454,5 +501,55 @@ internal sealed class WebServer
             "local token cookie + same-origin allowed");
         Check(local.Handle("GET", "/api/hello", null, new Dictionary<string, string>(), [], "", origin: "https://evil.com", fetchSite: "cross-site", host: "127.0.0.1:8790", headerToken: "secret-abc").GetAwaiter().GetResult().Status == 403,
             "local token blocks cross-site origin even with header token");
+
+        // OpenAI /v1/* route forwarding + host/origin/bearer guards on WebServer listener.
+        var requireV1Key = true;
+        var v1Server = new WebServer(() => null, () => null, (_, _, _, _, _, _) => Task.FromResult((200, (object)new { })))
+        {
+            LocalToken = "web-secret",
+            OpenAiKey = () => "v1-key",
+            OpenAiRequireKey = () => requireV1Key,
+            OpenAiRoute = async ctx =>
+            {
+                var bytes = Encoding.UTF8.GetBytes("""{"object":"list","data":[{"id":"agent-orchestrator-auto","object":"model"}]}""");
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes);
+            }
+        };
+        var v1Probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        v1Probe.Start();
+        var v1StartPort = ((IPEndPoint)v1Probe.LocalEndpoint).Port;
+        v1Probe.Stop();
+        Check(v1Server.Start(v1StartPort) && v1Server.Port is > 0, "v1 web server start");
+        try
+        {
+            using var http = new System.Net.Http.HttpClient();
+            int CallV1(string? bearer, string? host = null, string? origin = null)
+            {
+                using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, $"http://127.0.0.1:{v1Server.Port}/v1/models");
+                if (bearer is not null)
+                    req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + bearer);
+                if (host is not null)
+                    req.Headers.Host = host;
+                if (origin is not null)
+                    req.Headers.TryAddWithoutValidation("Origin", origin);
+                using var resp = http.Send(req);
+                return (int)resp.StatusCode;
+            }
+            Check(CallV1(null) == 401, "v1 requires Bearer key when OpenAiRequireKey is true");
+            Check(CallV1("wrong") == 401, "v1 rejects wrong Bearer key");
+            Check(CallV1("v1-key") == 200, "v1 accepts matching OpenAiKey");
+            Check(CallV1("web-secret") == 200, "v1 accepts LocalToken Bearer fallback");
+            Check(CallV1("v1-key", host: "evil.com") == 403, "v1 rejects foreign Host");
+            Check(CallV1("v1-key", origin: "https://evil.com") == 403, "v1 rejects browser Origin");
+            requireV1Key = false;
+            Check(CallV1(null) == 200, "v1 allows empty Bearer when OpenAiRequireKey is false");
+        }
+        finally
+        {
+            v1Server.Stop();
+        }
     }
 }

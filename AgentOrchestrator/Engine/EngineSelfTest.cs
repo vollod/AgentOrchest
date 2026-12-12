@@ -124,6 +124,9 @@ public static class EngineSelfTest
 
         // 13. Stage 4: End-to-end RunChatAsync & RunCodeAsync via loopback OpenAI SSE server
         TestEndToEndChatAndCodeLoopback();
+
+        // 14. OpenAiOrchestratorService: models list, multimodal parsing, Hub contracts, auto/fast/vision, and VRAM unload
+        TestOpenAiOrchestrator();
     }
 
     private static void TestLoopbackSse()
@@ -791,6 +794,332 @@ public static class EngineSelfTest
             try { serverTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
             try { Directory.Delete(projRoot, true); } catch (IOException) { }
             try { Directory.Delete(wfRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private static void TestOpenAiOrchestrator()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        // 1. Models payload & mode resolution
+        Check(OpenAiOrchestratorService.ResolveMode("agent-orchestrator-auto") == OpenAiOrchestratorService.ModeAuto &&
+              OpenAiOrchestratorService.ResolveMode("auto") == OpenAiOrchestratorService.ModeAuto &&
+              OpenAiOrchestratorService.ResolveMode("agent-orchestrator-fast") == OpenAiOrchestratorService.ModeFast &&
+              OpenAiOrchestratorService.ResolveMode("agent-orchestrator-vision") == OpenAiOrchestratorService.ModeVision &&
+              OpenAiOrchestratorService.ResolveMode("planner") is null,
+            "OpenAiOrchestratorService.ResolveMode failed.");
+
+        var listJson = System.Text.Json.JsonSerializer.Serialize(
+            OpenAiOrchestratorService.BuildModelsPayload(
+                config: null,
+                cardRoles: [("planner", "Planner"), ("reviewer", "Reviewer")],
+                imageModels: null));
+        var listNode = JsonNode.Parse(listJson)!;
+        var ids = listNode["data"]!.AsArray().Select(n => n!["id"]!.GetValue<string>()).ToList();
+        Check(ids.Contains(OpenAiOrchestratorService.ModeAuto) &&
+              ids.Contains(OpenAiOrchestratorService.ModeFast) &&
+              ids.Contains(OpenAiOrchestratorService.ModeVision) &&
+              ids.Contains("planner") &&
+              ids.Contains("reviewer"),
+            "BuildModelsPayload missing expected model ids.");
+
+        // 2. Multimodal message parsing & unsafe URL guard
+        const string samplePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        var mmReq = new JsonObject
+        {
+            ["messages"] = new JsonArray
+            {
+                new JsonObject { ["role"] = "system", ["content"] = "Return strict JSON with action, targetTool, scriptCode, boneMappingSuggestions, comment." },
+                new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = new JsonArray
+                    {
+                        new JsonObject { ["type"] = "text", ["text"] = "Align skeleton bones" },
+                        new JsonObject { ["type"] = "image_url", ["image_url"] = new JsonObject { ["url"] = samplePng } }
+                    }
+                }
+            }
+        };
+        var parsed = OpenAiOrchestratorService.ParseRequestMessages(mmReq);
+        Check(parsed.HasImages && parsed.Messages.Count == 1 && parsed.Messages[0].Images?.Count == 1 && parsed.LastUserText == "Align skeleton bones",
+            "Multimodal OpenAI message parsing failed.");
+
+        var badImg = false;
+        try
+        {
+            OpenAiOrchestratorService.ParseRequestMessages(new JsonObject
+            {
+                ["messages"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["role"] = "user",
+                        ["content"] = new JsonArray
+                        {
+                            new JsonObject { ["type"] = "image_url", ["image_url"] = new JsonObject { ["url"] = "file:///C:/Windows/win.ini" } }
+                        }
+                    }
+                }
+            });
+        }
+        catch (WorkflowException) { badImg = true; }
+        Check(badImg, "Unsafe non-data image_url was not rejected.");
+
+        // 3. Hub contract preservation (JSON & fenced blocks)
+        var jsonContract = OpenAiOrchestratorService.AnalyzeContract(parsed.SystemPrompts, parsed.LastUserText);
+        Check(jsonContract.RequiresJson && jsonContract.JsonFields.Contains("scriptCode") && jsonContract.JsonFields.Contains("boneMappingSuggestions"),
+            "AnalyzeContract did not detect Hub JSON contract.");
+        var cleanedJson = OpenAiOrchestratorService.CleanFinalReply(
+            "<think>reasoning</think>\n**Review: PASS.**\n```json\n{\"action\":\"run\",\"targetTool\":\"blender\",\"scriptCode\":\"import bpy\",\"boneMappingSuggestions\":{},\"comment\":\"ok\"}\n```\n",
+            jsonContract);
+        var parsedCleanJson = JsonNode.Parse(cleanedJson)!;
+        Check(parsedCleanJson["action"]?.GetValue<string>() == "run" && parsedCleanJson["targetTool"]?.GetValue<string>() == "blender",
+            $"CleanFinalReply broke JSON contract: {cleanedJson}");
+
+        var pymxsContract = OpenAiOrchestratorService.AnalyzeContract(["Respond with a ```pymxs block."], "");
+        Check(!pymxsContract.RequiresJson && pymxsContract.RequiredFences.Contains("pymxs"), "AnalyzeContract did not detect pymxs fence.");
+        var fencedOut = OpenAiOrchestratorService.CleanFinalReply("**Review: PASS.**\n```pymxs\nfrom pymxs import runtime as rt\n  print rt.selection\n```", pymxsContract);
+        Check(fencedOut == "```pymxs\nfrom pymxs import runtime as rt\n  print rt.selection\n```",
+            $"CleanFinalReply altered fenced block: {fencedOut}");
+
+        // Exact Hub EvaluateAndGenerateScriptAsync prompt ("pure python code ... without markdown wrappers")
+        var hubPipelinePrompt =
+            "Respond ONLY with a single valid JSON object matching this exact schema (no markdown fences):\n" +
+            "{\n" +
+            "  \"action\": \"approve | run_blender_script | run_max_script | pause_for_manual_edit\",\n" +
+            "  \"targetTool\": \"Blender | 3dsMax\",\n" +
+            "  \"scriptCode\": \"pure python code for bpy or pymxs without markdown wrappers; empty string if action is approve or pause_for_manual_edit\",\n" +
+            "  \"boneMappingSuggestions\": { \"sourceBone\": \"targetBone\" },\n" +
+            "  \"comment\": \"short explanation in Russian for the WPF log\"\n" +
+            "}";
+        var hubPipelineContract = OpenAiOrchestratorService.AnalyzeContract([hubPipelinePrompt], "");
+        Check(hubPipelineContract.RequiresJson && hubPipelineContract.RequiredFences.Count == 0,
+            $"Hub pipeline prompt misclassified: RequiresJson={hubPipelineContract.RequiresJson}, Fences={string.Join(",", hubPipelineContract.RequiredFences)}");
+
+        // Exact Hub ContextLoaderService copilot/agent_tool prompt
+        var hubCopilotPrompt =
+            "- Blender 4.2-5.x: ```python (bpy + undo_push)\n" +
+            "- 3ds Max 2024+: ```pymxs (import pymxs)\n" +
+            "- DAZ Studio: ```daz (ES5)\n" +
+            "Выводи РОВНО ОДИН блок ```agent_tool за шаг:\n" +
+            "```agent_tool\n{\"tool\":\"inspect_scene\"}\n```";
+        var hubCopilotContract = OpenAiOrchestratorService.AnalyzeContract([hubCopilotPrompt], "");
+        Check(!hubCopilotContract.RequiresJson &&
+              hubCopilotContract.RequiredFences.Contains("agent_tool") &&
+              hubCopilotContract.RequiredFences.Contains("python"),
+            "Hub copilot contract classification failed.");
+        var cleanedAgentTool = OpenAiOrchestratorService.CleanFinalReply(
+            "<think>check</think>\nСначала проверю сцену:\n```agent_tool\n{\"tool\":\"inspect_scene\"}\n```\nAO_REVIEW_PASS",
+            hubCopilotContract);
+        Check(cleanedAgentTool.Contains("```agent_tool\n{\"tool\":\"inspect_scene\"}\n```", StringComparison.Ordinal) &&
+              !cleanedAgentTool.Contains("AO_REVIEW_PASS", StringComparison.Ordinal),
+            $"CleanFinalReply broke agent_tool block: {cleanedAgentTool}");
+
+        // 4. Loopback end-to-end: auto (Planner -> Implementer -> Reviewer PASS & FIX), fast, vision
+        var port = AllocateLoopbackPort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var receivedModels = new List<string>();
+        var sawVisionImage = false;
+        var fixRoundRequested = false;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException) { break; }
+
+                ctx.Response.ContentType = "application/json";
+                if (ctx.Request.Url?.AbsolutePath == "/models")
+                {
+                    var mb = Encoding.UTF8.GetBytes("{\"data\":[{\"id\":\"planner-m\",\"context_length\":32768},{\"id\":\"impl-m\",\"context_length\":32768},{\"id\":\"rev-m\",\"context_length\":32768},{\"id\":\"vlm-m\",\"context_length\":32768}]}");
+                    ctx.Response.ContentLength64 = mb.Length;
+                    await ctx.Response.OutputStream.WriteAsync(mb, cts.Token).ConfigureAwait(false);
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                var reqNode = JsonNode.Parse(await reader.ReadToEndAsync(cts.Token).ConfigureAwait(false))!.AsObject();
+                var model = reqNode["model"]?.ToString() ?? "";
+                receivedModels.Add(model);
+                var rawMessages = reqNode["messages"] as JsonArray ?? [];
+                var reqParts = new List<string>();
+                foreach (var m in rawMessages.OfType<JsonObject>())
+                {
+                    var (txt, imgs) = OpenAiOrchestratorService.ExtractContentAndImages(m["content"]);
+                    reqParts.Add(txt);
+                    reqParts.AddRange(imgs);
+                }
+                var reqText = string.Join("\n", reqParts);
+                if (model == "vlm-m" && reqText.Contains(samplePng, StringComparison.Ordinal))
+                    sawVisionImage = true;
+
+                string replyText;
+                if (model == "planner-m")
+                {
+                    replyText = "1. Generate rig script\n2. Return strict Hub JSON.";
+                }
+                else if (model == "impl-m")
+                {
+                    if (reqText.Contains("```pymxs", StringComparison.Ordinal))
+                        replyText = "```pymxs\nfrom pymxs import runtime as rt\nrt.box()\n```";
+                    else if (fixRoundRequested && !reqText.Contains("fix comment field", StringComparison.Ordinal))
+                        replyText = "{\"action\":\"run\",\"targetTool\":\"blender\",\"scriptCode\":\"import bpy\",\"boneMappingSuggestions\":{},\"comment\":\"draft\"}";
+                    else if (fixRoundRequested && reqText.Contains("fix comment field", StringComparison.Ordinal))
+                        replyText = "{\"action\":\"run\",\"targetTool\":\"blender\",\"scriptCode\":\"import bpy\",\"boneMappingSuggestions\":{},\"comment\":\"fixed\"}";
+                    else
+                        replyText = "<think>ok</think>{\"action\":\"run\",\"targetTool\":\"blender\",\"scriptCode\":\"import bpy\",\"boneMappingSuggestions\":{},\"comment\":\"clean\"}";
+                }
+                else if (model == "rev-m")
+                {
+                    replyText = fixRoundRequested && !reqText.Contains("\"comment\":\"fixed\"", StringComparison.Ordinal)
+                        ? "AO_REVIEW_FIX: fix comment field to 'fixed'"
+                        : "AO_REVIEW_PASS";
+                }
+                else if (model == "vlm-m")
+                {
+                    replyText = "```python\nimport bpy\nprint('vision ok')\n```";
+                }
+                else
+                {
+                    replyText = "ok";
+                }
+
+                var payload = new JsonObject
+                {
+                    ["choices"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["index"] = 0,
+                            ["finish_reason"] = "stop",
+                            ["message"] = new JsonObject { ["role"] = "assistant", ["content"] = replyText }
+                        }
+                    }
+                };
+                var bytes = Encoding.UTF8.GetBytes(payload.ToJsonString());
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes, cts.Token).ConfigureAwait(false);
+                ctx.Response.Close();
+            }
+        }, cts.Token);
+
+        try
+        {
+            var cfg = new JsonObject
+            {
+                ["roles"] = new JsonObject
+                {
+                    ["planner"] = new JsonObject { ["base_url"] = $"http://127.0.0.1:{port}", ["api_key"] = "k", ["model"] = "planner-m", ["vision"] = false },
+                    ["implementer"] = new JsonObject { ["base_url"] = $"http://127.0.0.1:{port}", ["api_key"] = "k", ["model"] = "impl-m", ["vision"] = false },
+                    ["reviewer"] = new JsonObject { ["base_url"] = $"http://127.0.0.1:{port}", ["api_key"] = "k", ["model"] = "rev-m", ["vision"] = false }
+                },
+                ["custom_workers"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["id"] = "vision-helper",
+                        ["title"] = "Vision VLM",
+                        ["kind"] = "specialist",
+                        ["base_url"] = $"http://127.0.0.1:{port}",
+                        ["api_key"] = "k",
+                        ["model"] = "vlm-m",
+                        ["vision"] = true,
+                        ["description"] = "VLM helper",
+                        ["system_prompt"] = "Analyze viewport images."
+                    }
+                }
+            };
+
+            // auto PASS path
+            var autoRes = OpenAiOrchestratorService.ExecuteChatCompletionAsync(cfg, new JsonObject
+            {
+                ["model"] = "agent-orchestrator-auto",
+                ["temperature"] = 0.1,
+                ["messages"] = new JsonArray
+                {
+                    new JsonObject { ["role"] = "system", ["content"] = "Return strict JSON with action, targetTool, scriptCode, boneMappingSuggestions, comment." },
+                    new JsonObject { ["role"] = "user", ["content"] = "Create cube" }
+                }
+            }, ct: cts.Token).GetAwaiter().GetResult();
+            Check(autoRes.RolesExecuted.SequenceEqual(["planner", "implementer", "reviewer"]),
+                "Auto pipeline did not execute planner -> implementer -> reviewer.");
+            Check(JsonNode.Parse(autoRes.Content)?["comment"]?.GetValue<string>() == "clean",
+                $"Auto PASS response unexpected: {autoRes.Content}");
+
+            // auto FIX round path
+            fixRoundRequested = true;
+            var fixRes = OpenAiOrchestratorService.ExecuteChatCompletionAsync(cfg, new JsonObject
+            {
+                ["model"] = "agent-orchestrator-auto",
+                ["messages"] = new JsonArray
+                {
+                    new JsonObject { ["role"] = "system", ["content"] = "Return strict JSON with action, targetTool, scriptCode, boneMappingSuggestions, comment." },
+                    new JsonObject { ["role"] = "user", ["content"] = "Create cube" }
+                }
+            }, ct: cts.Token).GetAwaiter().GetResult();
+            Check(fixRes.RolesExecuted.SequenceEqual(["planner", "implementer", "reviewer", "implementer"]),
+                "Auto FIX round did not invoke implementer repair pass.");
+            Check(JsonNode.Parse(fixRes.Content)?["comment"]?.GetValue<string>() == "fixed",
+                $"Auto FIX response unexpected: {fixRes.Content}");
+            fixRoundRequested = false;
+
+            // fast path
+            var fastRes = OpenAiOrchestratorService.ExecuteChatCompletionAsync(cfg, new JsonObject
+            {
+                ["model"] = "agent-orchestrator-fast",
+                ["messages"] = new JsonArray
+                {
+                    new JsonObject { ["role"] = "system", ["content"] = "Return ```pymxs code." },
+                    new JsonObject { ["role"] = "user", ["content"] = "Box in 3ds Max" }
+                }
+            }, ct: cts.Token).GetAwaiter().GetResult();
+            Check(fastRes.RolesExecuted.SequenceEqual(["implementer"]) && fastRes.Content.Contains("```pymxs", StringComparison.Ordinal),
+                $"Fast path response unexpected: {fastRes.Content}");
+
+            // vision path
+            var visionRes = OpenAiOrchestratorService.ExecuteChatCompletionAsync(cfg, new JsonObject
+            {
+                ["model"] = "agent-orchestrator-vision",
+                ["messages"] = mmReq["messages"]!.DeepClone()
+            }, ct: cts.Token).GetAwaiter().GetResult();
+            Check(visionRes.RolesExecuted.SequenceEqual(["vision-helper"]) && sawVisionImage &&
+                  visionRes.Content.Contains("```python", StringComparison.Ordinal),
+                $"Vision path failed: roles=[{string.Join(",", visionRes.RolesExecuted)}] sawImg={sawVisionImage} content={visionRes.Content}");
+
+            // auto with attached image (falls back to vision-helper VLM observer -> planner -> implementer -> reviewer)
+            sawVisionImage = false;
+            var autoMmRes = OpenAiOrchestratorService.ExecuteChatCompletionAsync(cfg, new JsonObject
+            {
+                ["model"] = "agent-orchestrator-auto",
+                ["messages"] = mmReq["messages"]!.DeepClone()
+            }, ct: cts.Token).GetAwaiter().GetResult();
+            Check(autoMmRes.RolesExecuted.SequenceEqual(["vision-helper", "planner", "implementer", "reviewer"]) && sawVisionImage &&
+                  JsonNode.Parse(autoMmRes.Content)?["comment"]?.GetValue<string>() == "clean",
+                $"Auto multimodal fallback failed: roles=[{string.Join(",", autoMmRes.RolesExecuted)}] sawImg={sawVisionImage} content={autoMmRes.Content}");
+
+            // 5. VRAM Unload
+            var hostUnloaded = false;
+            var unloadBytes = OpenAiOrchestratorService.UnloadAllVramAsync(
+                NullWorkflowSink.Instance,
+                _ => { hostUnloaded = true; return Task.CompletedTask; },
+                cts.Token).GetAwaiter().GetResult();
+            var unloadNode = JsonNode.Parse(unloadBytes)!;
+            Check(hostUnloaded && unloadNode["ok"]?.GetValue<bool>() == true && unloadNode["unloaded"]?.GetValue<bool>() == true,
+                "UnloadAllVramAsync failed.");
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); listener.Close(); } catch { }
+            try { serverTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
         }
     }
 }

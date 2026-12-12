@@ -13,7 +13,7 @@ namespace AgentOrchestrator;
 // (a loopback caller, Host 127.0.0.1:<port> or localhost:<port>, then "Authorization: Bearer <key>") before its body is read.
 internal static class LocalApi
 {
-    internal const int DefaultPort = 8830;
+    internal const int DefaultPort = 5055;
     internal const string KeyName = "AO_LOCAL_API_KEY";
     internal const int MaxBody = 25 << 20;
 
@@ -97,7 +97,7 @@ internal static class LocalApi
     }
 
     // The listener: `route` sees only requests that passed the gate, and reads their body itself (up to MaxBody).
-    internal sealed class Server(int port, Func<string?> key, Func<HttpListenerContext, Task> route) : IDisposable
+    internal sealed class Server(int port, Func<string?> key, Func<HttpListenerContext, Task> route, Func<bool>? requireKey = null) : IDisposable
     {
         private HttpListener? _listener;
 
@@ -139,10 +139,13 @@ internal static class LocalApi
             var (request, response) = (context.Request, context.Response);
             try
             {
+                var mustRequireKey = requireKey?.Invoke() ?? true;
                 // http.sys routes on the Host header, so a LAN device could reach the port: only this PC's connections count.
                 if (!IPAddress.IsLoopback(request.RemoteEndPoint.Address) || !HostAllowed(request.Headers["Host"], port))
                     await Write(response, 403, Error("Only this PC's programs may call the local API"));
-                else if (!KeyMatches(request.Headers["Authorization"], key() ?? ""))
+                else if (request.Headers["Origin"] is not null || string.Equals(request.Headers["Sec-Fetch-Site"], "cross-site", StringComparison.OrdinalIgnoreCase))
+                    await Write(response, 403, Error("Cross-site browser requests are not allowed"));
+                else if (mustRequireKey && !KeyMatches(request.Headers["Authorization"], key() ?? ""))
                     await Write(response, 401, Error("Wrong or missing API key"));
                 else
                     await route(context);
@@ -177,8 +180,8 @@ internal static class LocalApi
         }
         Check(KeyMatches("Bearer k1", "k1") && !KeyMatches("Bearer k1x", "k1") && !KeyMatches("Bearer k", "k1") && !KeyMatches("bearer k1", "k1") &&
             !KeyMatches("k1", "k1") && !KeyMatches(null, "k1") && !KeyMatches("Bearer ", ""), "bearer key");
-        Check(HostAllowed("127.0.0.1:8830", 8830) && HostAllowed("localhost:8830", 8830) && !HostAllowed("evil.com:8830", 8830) &&
-            !HostAllowed("127.0.0.1:8831", 8830) && !HostAllowed(null, 8830), "host");
+        Check(HostAllowed("127.0.0.1:5055", 5055) && HostAllowed("localhost:5055", 5055) && !HostAllowed("evil.com:5055", 5055) &&
+            !HostAllowed("127.0.0.1:5056", 5055) && !HostAllowed(null, 5055), "host");
         var error = JsonNode.Parse(Error("x"))!;
         Check(error["error"]?["message"]?.GetValue<string>() == "x" && error["error"]?["type"]?.GetValue<string>() == "invalid_request_error", "error shape");
         (string, string)[] workers = [("planner", "planner"), ("w1", "my coder")];
@@ -206,22 +209,25 @@ internal static class LocalApi
         probe.Start();
         var port = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
+        var requireKey = true;
         using var server = new Server(port, () => "k", async context =>
         {
             context.Response.StatusCode = 200;
             await context.Response.OutputStream.WriteAsync("ok"u8.ToArray());
-        });
+        }, () => requireKey);
         Check(server.Start(), "server starts");
         using (var taken = new Server(port, () => "k", _ => Task.CompletedTask))
             Check(!taken.Start(), "a taken port: false");
         using var http = new HttpClient();
-        (int Status, string Type, string Body) Call(string? auth, string? host = null)
+        (int Status, string Type, string Body) Call(string? auth, string? host = null, string? origin = null)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/v1/models");
             if (auth is not null)
                 request.Headers.TryAddWithoutValidation("Authorization", auth);
             if (host is not null)
                 request.Headers.Host = host;
+            if (origin is not null)
+                request.Headers.TryAddWithoutValidation("Origin", origin);
             using var response = http.Send(request);
             return ((int)response.StatusCode, response.Content.Headers.ContentType?.MediaType ?? "", response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
         }
@@ -230,5 +236,9 @@ internal static class LocalApi
         Check(Call("Bearer x").Status == 401, "wrong key: 401");
         Check(Call("Bearer k") is (200, _, "ok"), "right key: the route");
         Check(Call("Bearer k", "evil.com") is (403, "application/json", _), "foreign host: 403");
+        Check(Call("Bearer k", origin: "https://evil.com") is (403, "application/json", _), "browser origin: 403");
+        requireKey = false;
+        Check(Call(null) is (200, _, "ok"), "optional key mode: no key allowed");
+        Check(Call(null, origin: "https://evil.com") is (403, "application/json", _), "optional key mode: browser origin still 403");
     }
 }

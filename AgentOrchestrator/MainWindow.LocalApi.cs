@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -10,7 +11,7 @@ using System.Windows;
 namespace AgentOrchestrator;
 
 // Settings > Connections > Local API for my apps (LocalApi.cs): an OpenAI-compatible server on 127.0.0.1:AppSettings.LocalApiPort for
-// this PC's own programs, behind a bearer key (ApiKeys under LocalApi.KeyName: read from the store, never left in the environment).
+// this PC's own programs, with optional bearer key (ApiKeys under LocalApi.KeyName: read from the store, never left in the environment).
 public partial class MainWindow
 {
     private LocalApi.Server? _localApi;
@@ -18,7 +19,7 @@ public partial class MainWindow
 
     internal string? LocalApiKey() => ApiKeys.Get(LocalApi.KeyName);
     private volatile string? _localApiKey; // what the server checks: read from the store on start, replaced by New key
-    private volatile CancellationTokenSource? _localApiCts; // the --api-target run now: StopLocalApi cancels it
+    private volatile CancellationTokenSource? _localApiCts; // the --api-target / orchestrator run now: StopLocalApi cancels it
     private bool _localApiLoading; // UI thread: an app's call is making its worker ready (LocalApiTargetAsync); turns and Load models wait
 
     // Test seams (--webapp-smoke): in place of the engine's --api-target run, and of the picture job.
@@ -55,7 +56,7 @@ public partial class MainWindow
         if (_localApiKey is not { Length: > 0 })
             NewLocalApiKey();
         var port = _settings.LocalApiPort is > 0 and < 65536 ? _settings.LocalApiPort : LocalApi.DefaultPort;
-        var server = new LocalApi.Server(port, () => _localApiKey, LocalApiRoute);
+        var server = new LocalApi.Server(port, () => _localApiKey, LocalApiRoute, () => _settings.LocalApiRequireKey);
         if (server.Start())
         {
             _localApi = server;
@@ -80,6 +81,12 @@ public partial class MainWindow
     private void RefreshLocalApi()
     {
         LocalApiToggle.IsChecked = _settings.LocalApi;
+        LocalApiRequireKeyToggle.IsChecked = _settings.LocalApiRequireKey;
+        if (!LocalApiPortBox.IsKeyboardFocusWithin)
+        {
+            var port = _settings.LocalApiPort is > 0 and < 65536 ? _settings.LocalApiPort : LocalApi.DefaultPort;
+            LocalApiPortBox.Text = port.ToString(CultureInfo.InvariantCulture);
+        }
         LocalApiStateText.Text = _localApiStateText();
         LocalApiKeyBox.Text = _localApi is not null ? _localApiKey ?? "" : "";
     }
@@ -103,23 +110,50 @@ public partial class MainWindow
         Toast(Loc.T("local_api.new_key_toast"));
     }
 
+    private void LocalApiPortApply_Click(object sender, RoutedEventArgs e)
+    {
+        if (!int.TryParse(LocalApiPortBox.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var port) || port is < 1024 or > 65535)
+        {
+            Toast(Loc.T("local_api.port_invalid"), "#F7C873");
+            RefreshLocalApi();
+            return;
+        }
+        _settings.LocalApiPort = port;
+        _settings.Save();
+        if (_settings.LocalApi)
+            StartLocalApi();
+        else
+            RefreshLocalApi();
+        Toast(Loc.T("local_api.port_updated", port));
+    }
+
+    private void LocalApiRequireKey_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.LocalApiRequireKey = LocalApiRequireKeyToggle.IsChecked == true;
+        _settings.Save();
+        RefreshLocalApi();
+    }
+
     private async Task LocalApiRoute(HttpListenerContext ctx)
     {
         var (method, path) = (ctx.Request.HttpMethod, ctx.Request.Url?.AbsolutePath.TrimEnd('/') ?? "");
         if (method == "GET" && path == "/v1/models")
         {
-            var data = await Dispatcher.InvokeAsync(() =>
+            var payload = await Dispatcher.InvokeAsync(() =>
             {
                 ScanImageFolder();
-                return _cards.Select(c => new { id = c.Role, @object = "model", owned_by = "agent-orchestrator", name = c.Title, kind = "chat" })
-                    .Concat(ImageShare.Models(_imgLocal).Select(m => new { id = m.Id, @object = "model", owned_by = "agent-orchestrator", name = m.Name, kind = "image" }))
-                    .ToList();
+                return Engine.OpenAiOrchestratorService.BuildModelsPayload(
+                    config: null,
+                    cardRoles: _cards.Select(c => (c.Role, c.Title)),
+                    imageModels: ImageShare.Models(_imgLocal).Select(m => (m.Id, m.Name)));
             });
-            await LocalApiReply(ctx, 200, JsonSerializer.SerializeToUtf8Bytes(new { @object = "list", data }));
+            await LocalApiReply(ctx, 200, JsonSerializer.SerializeToUtf8Bytes(payload));
             return;
         }
         if (method == "POST" && path == "/v1/chat/completions")
             await LocalApiChat(ctx);
+        else if (method == "POST" && path == "/v1/unload")
+            await LocalApiUnloadAsync(ctx);
         else if (method == "POST" && path == "/v1/images/generations")
             await LocalApiImages(ctx);
         else
@@ -152,13 +186,18 @@ public partial class MainWindow
     private static readonly HttpClient LocalApiHttp = new(new SocketsHttpHandler { MaxResponseDrainSize = 0 }) { Timeout = Timeout.InfiniteTimeSpan }; // a stream has no overall cap; a hang-up closes the upstream at once (no drain)
     private readonly SemaphoreSlim _localApiTargets = new(1, 1); // one engine target at a time: two app calls never load at once
 
-    // POST /v1/chat/completions: the worker the model names, made ready by the engine, then the request passed through unchanged
-    // but for the worker's defaults under it and its real model id; the reply streams back as it comes.
+    // POST /v1/chat/completions: routes agent-orchestrator-auto / fast / vision through multi-role Engine orchestration,
+    // and direct worker names cleanly to their model endpoint.
     private async Task LocalApiChat(HttpListenerContext ctx)
     {
         if (await LocalApiBody(ctx) is not { } body)
             return;
         var model = body["model"] is JsonValue m && m.TryGetValue<string>(out var name) ? name : null;
+        if (Engine.OpenAiOrchestratorService.ResolveMode(model) is { } mode)
+        {
+            await LocalApiOrchestrateAsync(ctx, body, mode);
+            return;
+        }
         var (role, roles, timeout, autoLoad) = await Dispatcher.InvokeAsync(() =>
         {
             var role = LocalApi.ResolveWorker(model, _cards.Select(c => (c.Role, c.Title)));
@@ -170,7 +209,8 @@ public partial class MainWindow
         });
         if (role is null)
         {
-            await LocalApiReply(ctx, 400, LocalApi.Error($"No worker named \"{model}\": use one of {roles}"));
+            var available = string.Join(", ", Engine.OpenAiOrchestratorService.AllModes) + (roles.Length > 0 ? ", " + roles : "");
+            await LocalApiReply(ctx, 400, LocalApi.Error($"No worker named \"{model}\": use one of {available}"));
             return;
         }
         LocalApi.Target target;
@@ -306,6 +346,119 @@ public partial class MainWindow
         }
     }
 
+    private async Task LocalApiOrchestrateAsync(HttpListenerContext ctx, JsonObject body, string mode)
+    {
+        var stream = body["stream"] is JsonValue sv && sv.TryGetValue<bool>(out var sb) && sb;
+        await _localApiTargets.WaitAsync();
+        string? temp = null;
+        var loading = false;
+        var counted = false;
+        var freedOnce = false;
+        try
+        {
+            using var cap = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cap.Token);
+            var (busy, folder) = await Dispatcher.InvokeAsync(() =>
+            {
+                var busy = ModelsWorking || _loadingRole is not null;
+                if (busy)
+                    return (true, "");
+                if (_workflowRoot is null)
+                    throw new InvalidOperationException("The engine folder is not set");
+                _localApiLoading = loading = true;
+                var prepared = LauncherLogic.PrepareChatFolder(SelectedProjectPath(), _workflowRoot, CurrentWorkers(), out _);
+                temp = prepared.IsTemp ? prepared.Path : null;
+                ApplyRuntimeEnvironment();
+                return (false, prepared.Path);
+            });
+            if (busy)
+            {
+                ctx.Response.AddHeader("Retry-After", "10");
+                await LocalApiReply(ctx, 503, LocalApi.Error("AO is busy with another model; retry when its turn ends", "server_error"));
+                return;
+            }
+            _localApiCts = linked;
+            Interlocked.Increment(ref _localApiStreams);
+            counted = true;
+            var result = await Engine.InProcessRunner.ExecuteOpenAiChatAsync(
+                _workflowRoot!,
+                folder,
+                body,
+                line =>
+                {
+                    if (!line.StartsWith(LauncherLogic.EventPrefix, StringComparison.Ordinal))
+                        _ = Dispatcher.BeginInvoke(() => Log($"Local API ({mode}): {line}"));
+                },
+                async (_, _, _) =>
+                {
+                    if (freedOnce)
+                        return;
+                    freedOnce = true;
+                    await Dispatcher.InvokeAsync(FreeGpuForChat);
+                },
+                linked.Token);
+            if (stream)
+                await Engine.OpenAiOrchestratorService.StreamChatCompletionAsync(ctx.Response, result, linked.Token);
+            else
+                await LocalApiReply(ctx, 200, Engine.OpenAiOrchestratorService.SerializeChatCompletion(result));
+        }
+        catch (Engine.WorkflowException ex)
+        {
+            await LocalApiReply(ctx, 400, LocalApi.Error(ex.Message));
+        }
+        catch (InvalidOperationException ex)
+        {
+            await LocalApiReply(ctx, 400, LocalApi.Error(ex.Message));
+        }
+        catch (OperationCanceledException)
+        {
+            await LocalApiReply(ctx, 503, LocalApi.Error("The request was cancelled", "server_error"));
+        }
+        finally
+        {
+            _localApiCts = null;
+            if (counted)
+                Interlocked.Decrement(ref _localApiStreams);
+            if (loading)
+                _ = Dispatcher.BeginInvoke(() => _localApiLoading = false);
+            _localApiTargets.Release();
+            if (temp is not null)
+                try { Directory.Delete(temp, true); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    // POST /v1/unload: unloads all loaded GPU models (llama-server, image server, Chatterbox, shared models) for Universal 3D Hub VRAM handoff.
+    private async Task LocalApiUnloadAsync(HttpListenerContext ctx)
+    {
+        try { _localApiCts?.Cancel(); } catch (ObjectDisposedException) { }
+        var locked = await _localApiTargets.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            var payload = await Engine.InProcessRunner.UnloadAllVramAsync(
+                line => _ = Dispatcher.BeginInvoke(() => Log($"Local API (unload): {line}")),
+                async ct =>
+                {
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        StopLocalServer();
+                        if (!ImageBusy)
+                            StopImageServer();
+                        if (_freeGpuChatterbox?.Loaded() ?? Chatterbox.Loaded)
+                            _ = Task.Run(_freeGpuChatterbox?.Unload ?? Chatterbox.Unload);
+                    });
+                    if (_settings.ShareModels)
+                        await UnloadSharedChatModelsAsync(ct);
+                });
+            await Dispatcher.InvokeAsync(() => Log("Local API: unloaded VRAM via POST /v1/unload"));
+            await LocalApiReply(ctx, 200, payload);
+        }
+        finally
+        {
+            if (locked)
+                _localApiTargets.Release();
+        }
+    }
+
     // POST /v1/images/generations: one picture job through the Images page (its status line, its GPU rule), in a temp folder; while
     // another picture is being made the call waits its turn. Local image models only; the page's own settings are left as they are.
     private async Task LocalApiImages(HttpListenerContext ctx)
@@ -396,7 +549,7 @@ public partial class MainWindow
             l.Start();
             return ((IPEndPoint)l.LocalEndpoint).Port;
         }
-        var (on, port) = (_settings.LocalApi, _settings.LocalApiPort);
+        var (on, port, requireKey) = (_settings.LocalApi, _settings.LocalApiPort, _settings.LocalApiRequireKey);
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
         async Task<(int, string)> Get(int at, string? key)
         {
@@ -409,6 +562,7 @@ public partial class MainWindow
         HttpListener? blocker = null;
         try
         {
+            _settings.LocalApiRequireKey = true;
             var p = _settings.LocalApiPort = FreePort();
             Click(true);
             var key = LocalApiKeyBox.Text;
@@ -422,10 +576,23 @@ public partial class MainWindow
                 return Fail($"/v1/models with the key: {status}");
             using (var doc = JsonDocument.Parse(body))
             {
-                var chat = doc.RootElement.GetProperty("data").EnumerateArray().Where(m => m.GetProperty("kind").GetString() == "chat").Select(m => m.GetProperty("id").GetString()).ToList();
+                var data = doc.RootElement.GetProperty("data").EnumerateArray().ToList();
+                var chat = data.Where(m => m.GetProperty("kind").GetString() == "chat").Select(m => m.GetProperty("id").GetString()).ToList();
+                var orch = data.Where(m => m.GetProperty("kind").GetString() == "orchestrator").Select(m => m.GetProperty("id").GetString()).ToList();
                 if (!_cards.Select(c => c.Role).All(chat.Contains) || chat.Count != _cards.Count)
                     return Fail($"the workers listed: {string.Join(",", chat)}");
+                if (!Engine.OpenAiOrchestratorService.AllModes.All(orch.Contains))
+                    return Fail($"the orchestrator modes listed: {string.Join(",", orch)}");
             }
+            LocalApiRequireKeyToggle.IsChecked = false;
+            LocalApiRequireKeyToggle.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            if ((await Get(p, null)).Item1 != 200)
+                return Fail("optional Bearer key mode failed");
+            LocalApiRequireKeyToggle.IsChecked = true;
+            LocalApiRequireKeyToggle.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            if ((await Get(p, null)).Item1 != 401)
+                return Fail("restoring required Bearer key mode failed");
+
             LocalApiNewKey_Click(this, new RoutedEventArgs());
             var fresh = LocalApiKeyBox.Text;
             if (fresh == key || fresh.Length != 43 || (await Get(p, key)).Item1 != 401 || (await Get(p, fresh)).Item1 != 200)
@@ -454,7 +621,7 @@ public partial class MainWindow
         {
             blocker?.Close();
             StopLocalApi();
-            (_settings.LocalApi, _settings.LocalApiPort) = (on, port);
+            (_settings.LocalApi, _settings.LocalApiPort, _settings.LocalApiRequireKey) = (on, port, requireKey);
             _settings.Save();
             RefreshLocalApi();
         }
@@ -628,6 +795,20 @@ public partial class MainWindow
                     return Fail($"images with no prompt: {(int)response.StatusCode}");
             if (JsonSerializer.Serialize(_settings.ImageGen) != settingsBefore)
                 return Fail("images changed the page's settings");
+            var prevStub = _stopServerStub;
+            var stopCalls = 0;
+            _stopServerStub = () => stopCalls++;
+            try
+            {
+                using var unloadResp = await Post("/v1/unload", "{}");
+                var unloadText = await unloadResp.Content.ReadAsStringAsync();
+                if ((int)unloadResp.StatusCode != 200 || JsonNode.Parse(unloadText)?["unloaded"]?.GetValue<bool>() != true || stopCalls < 1)
+                    return Fail($"unload: {(int)unloadResp.StatusCode} {unloadText} stops={stopCalls}");
+            }
+            finally
+            {
+                _stopServerStub = prevStub;
+            }
             return true;
         }
         finally

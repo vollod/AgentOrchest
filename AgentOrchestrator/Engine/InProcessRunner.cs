@@ -286,4 +286,38 @@ public static class InProcessRunner
                    ?? throw new WorkflowException("The engine did not report the worker's target");
         }, ct);
     }
+
+    internal static Task<OpenAiChatResult> ExecuteOpenAiChatAsync(
+        string workflowRoot,
+        string folder,
+        JsonObject requestBody,
+        Action<string> onLine,
+        Func<string, bool, CancellationToken, Task>? onBeforeRoleLoad = null,
+        CancellationToken ct = default)
+    {
+        return Task.Run(async () =>
+        {
+            var sink = CreateLineSink(onLine);
+            var config = LoadConfig(folder);
+            return await OpenAiOrchestratorService.ExecuteChatCompletionAsync(
+                config,
+                requestBody,
+                workflowRoot,
+                sink,
+                onBeforeRoleLoad,
+                ct).ConfigureAwait(false);
+        }, ct);
+    }
+
+    internal static Task<byte[]> UnloadAllVramAsync(
+        Action<string> onLine,
+        Func<CancellationToken, Task>? hostUnloadAsync = null,
+        CancellationToken ct = default)
+    {
+        return Task.Run(async () =>
+        {
+            var sink = CreateLineSink(onLine);
+            return await OpenAiOrchestratorService.UnloadAllVramAsync(sink, hostUnloadAsync, ct).ConfigureAwait(false);
+        }, ct);
+    }
 }

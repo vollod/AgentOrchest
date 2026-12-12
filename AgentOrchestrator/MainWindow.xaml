@@ -2261,6 +2261,16 @@
                         <Border Style="{StaticResource SettingsDivider}" />
                         <TextBlock x:Name="LocalApiStateText" TextWrapping="Wrap" Margin="0,12,0,0" />
                         <DockPanel Margin="0,12,0,0">
+                            <Button x:Name="LocalApiPortApplyButton" DockPanel.Dock="Right" Content="{local:Tr settings.connections.local_api_apply}" Padding="11,6" Margin="10,0,0,0" VerticalAlignment="Center" Click="LocalApiPortApply_Click" />
+                            <TextBlock DockPanel.Dock="Left" Text="{local:Tr settings.connections.local_api_port}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                            <TextBox x:Name="LocalApiPortBox" MaxLength="5" Width="90" HorizontalAlignment="Left" AutomationProperties.Name="{local:Tr settings.connections.local_api_port}" />
+                        </DockPanel>
+                        <DockPanel Margin="0,12,0,0">
+                            <ToggleButton x:Name="LocalApiRequireKeyToggle" DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" Click="LocalApiRequireKey_Click" VerticalAlignment="Center"
+                                          AutomationProperties.Name="{local:Tr settings.connections.local_api_require_key}" />
+                            <TextBlock Text="{local:Tr settings.connections.local_api_require_key}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                        </DockPanel>
+                        <DockPanel Margin="0,12,0,0">
                         <Button DockPanel.Dock="Right" Content="{local:Tr settings.connections.new_key}" Padding="11,6" Margin="10,0,0,0" VerticalAlignment="Center" Click="LocalApiNewKey_Click" />
                         <Button DockPanel.Dock="Right" Content="{local:Tr common.copy}" Padding="11,6" Margin="10,0,0,0" VerticalAlignment="Center" Click="LocalApiCopy_Click" />
                         <TextBox x:Name="LocalApiKeyBox" IsReadOnly="True" AutomationProperties.Name="{local:Tr settings.connections.api_key}" />

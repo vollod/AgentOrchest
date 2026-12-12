@@ -394,9 +394,10 @@ internal sealed class AppSettings
     // Settings > Connections > Share models (MainWindow.Share.cs, ModelShare.cs). ShareModels: this PC serves its models on its
     // Tailscale address. ShareHost: on the other PC, the primary PC's Tailscale IPv4 while connected ("" = not). Keys: ApiKeys.
     public bool ShareModels { get; set; }
-    // Settings > Connections > Local API for my apps (MainWindow.LocalApi.cs): 127.0.0.1:LocalApiPort for this PC's own programs; the port is settings.json only.
+    // Settings > Connections > Local API for my apps (MainWindow.LocalApi.cs): 127.0.0.1:LocalApiPort for this PC's own programs.
     public bool LocalApi { get; set; }
-    public int LocalApiPort { get; set; } = 8830;
+    public int LocalApiPort { get; set; } = 5055;
+    public bool LocalApiRequireKey { get; set; }
     public string ShareHost { get; set; } = "";
 
     // The launcher's data folder (settings, conversations, worker config). AGENT_ORCHESTRATOR_DATA redirects it (used by

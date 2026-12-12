@@ -721,8 +721,10 @@ public static class ImageAndExtras
             if (node is not JsonObject m)
                 continue;
             var role = m["role"]?.ToString() ?? "";
-            var content = m["content"]?.ToString() ?? "";
-            if (role is not ("user" or "assistant") || string.IsNullOrWhiteSpace(content))
+            var (content, images) = m["content"] is JsonArray
+                ? OpenAiOrchestratorService.ExtractContentAndImages(m["content"])
+                : (m["content"]?.ToString() ?? "", new List<string>());
+            if (role is not ("user" or "assistant") || (string.IsNullOrWhiteSpace(content) && images.Count == 0))
                 continue;
             if (role == "assistant" && content.StartsWith(PictureLine, StringComparison.Ordinal))
             {
@@ -733,7 +735,12 @@ public static class ImageAndExtras
             }
             else
             {
-                outList.Add(new EngineMessage { Role = role, Content = content });
+                outList.Add(new EngineMessage
+                {
+                    Role = role,
+                    Content = content,
+                    Images = images.Count > 0 ? images : null
+                });
             }
         }
         return outList;

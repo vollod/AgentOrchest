@@ -168,7 +168,13 @@ public partial class MainWindow
         Seed("", "chat", new("user", "Theme tokens for Graphite", now.AddDays(-2)), new("assistant", "`#1E1E1E` window, `#303030` cards.", now.AddDays(-2)));
         _store.Archive(Seed("", "chat", new("user", "Docs: remote access page", now.AddDays(-8)), new("assistant", "Drafted.", now.AddDays(-8))), true);
 
-        var server = new WebServer(() => _webTailnet?.Login, () => _webTailnet?.OwnerOrigins, WebApi) { DevLogin = _webTailnet?.Login };
+        var server = new WebServer(() => _webTailnet?.Login, () => _webTailnet?.OwnerOrigins, WebApi)
+        {
+            DevLogin = _webTailnet?.Login,
+            OpenAiRoute = LocalApiRoute,
+            OpenAiKey = () => _localApiKey ?? LocalApiKey(),
+            OpenAiRequireKey = () => _settings.LocalApiRequireKey
+        };
         if (!server.Start(port) || server.Port != port)
         {
             server.Stop();
@@ -220,7 +226,13 @@ public partial class MainWindow
             if (_webServe == ServeOnTailnet)
             {
                 var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
-                var server = new WebServer(() => null, () => null, WebApi) { LocalToken = token };
+                var server = new WebServer(() => null, () => null, WebApi)
+                {
+                    LocalToken = token,
+                    OpenAiRoute = LocalApiRoute,
+                    OpenAiKey = () => _localApiKey ?? LocalApiKey(),
+                    OpenAiRequireKey = () => _settings.LocalApiRequireKey
+                };
                 if (!server.Start(_settings.WebAppPort))
                 {
                     _webFailure = $"no free port from {_settings.WebAppPort}";
@@ -244,7 +256,12 @@ public partial class MainWindow
             }
             _webTailnet = status;
             _webLocalToken = null;
-            var smokeServer = new WebServer(() => _webTailnet?.Login, () => _webTailnet?.OwnerOrigins, WebApi);
+            var smokeServer = new WebServer(() => _webTailnet?.Login, () => _webTailnet?.OwnerOrigins, WebApi)
+            {
+                OpenAiRoute = LocalApiRoute,
+                OpenAiKey = () => _localApiKey ?? LocalApiKey(),
+                OpenAiRequireKey = () => _settings.LocalApiRequireKey
+            };
             if (!smokeServer.Start(_settings.WebAppPort))
             {
                 _webFailure = $"no free port from {_settings.WebAppPort}";
