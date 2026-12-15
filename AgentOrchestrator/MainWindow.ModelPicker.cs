@@ -40,19 +40,24 @@ public partial class MainWindow
     private static readonly HashSet<string> ImageArchitectures = new(StringComparer.OrdinalIgnoreCase)
         { "flux", "sd1", "sd2", "sdxl", "sd3", "aura", "ltxv", "hyvid", "wan", "hidream", "cosmos", "lumina2", "chroma", "qwen_image" };
 
-    // Off the UI thread: each choice's GGUF on this computer gives its size, its vision projector and its architecture. A
-    // model whose file is not found (a Hugging Face id not downloaded) is Text only, size unknown.
+    // Off the UI thread: each choice's GGUF or .strata bundle on this computer gives its size, vision support, and architecture.
     private static List<PickerEntry> DescribeChoices(IEnumerable<ModelChoice> choices, string modelsFolder, string hubCache)
     {
         var ggufs = LauncherLogic.FindLocalGgufs(modelsFolder, hubCache);
         string? FileOf(ModelChoice c) =>
             c.File is { } f && File.Exists(f) ? f
-            : c.LoadPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(c.LoadPath) ? c.LoadPath
+            : (c.LoadPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || Engine.StrataPackageResolver.IsStrataPath(c.LoadPath)) && File.Exists(c.LoadPath) ? c.LoadPath
             : ggufs.Where(g => g.Repo.Equals(c.LoadPath, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(g => c.Variant is { } v && g.Variant.Equals(v, StringComparison.OrdinalIgnoreCase)).FirstOrDefault()?.File;
         return choices.Select(c =>
         {
             var file = FileOf(c);
+            if (Engine.StrataPackageResolver.IsStrataPath(file) && Engine.StrataPackageResolver.ResolveFromPrimaryFile(file!) is { } pkg)
+            {
+                var strataQuant = c.Variant is { Length: > 0 } sv ? sv : pkg.QuantHint;
+                return new PickerEntry(c, c.Label.Split("  ·  ")[0], strataQuant.Length > 0 ? strataQuant : "STRATA", pkg.TotalBytes,
+                    pkg.SupportsVision ? PickerGroups[1] : PickerGroups[0], file);
+            }
             var (model, vision) = file is null ? (0L, 0L) : VramEstimate.FileSizes(file);
             var meta = LauncherLogic.ReadGgufMetadata(file);
             // A language model's GGUF carries its tokenizer; a diffusion model's (Flux, Qwen-Image, MOSS-Image) has none.

@@ -1156,6 +1156,14 @@
                         <ProgressBar x:Name="LoadModelsProgress" Maximum="1" Height="2" VerticalAlignment="Bottom" Margin="0,0,0,-3"
                                      Background="Transparent" BorderThickness="0" Foreground="{DynamicResource Accent}" Visibility="Collapsed" /></Grid>
                 </Button>
+                <Button x:Name="UnloadModelsButton" Style="{StaticResource GhostButton}" VerticalAlignment="Center" Margin="0,0,8,0" Padding="7,3"
+                        FontSize="11" Click="UnloadModels_Click" IsEnabled="False" AutomationProperties.Name="{local:Tr models.unload_btn}"
+                        ToolTipService.ShowOnDisabled="True" ToolTip="{local:Tr models.unload_tip}">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE898;" Style="{StaticResource RailGlyph}" FontSize="11" Margin="0,0,5,0" />
+                        <TextBlock Text="{local:Tr models.unload_btn}" />
+                    </StackPanel>
+                </Button>
                 <Button x:Name="TitleChatButton" Style="{StaticResource GhostButton}" VerticalAlignment="Center" Margin="0,0,8,0"
                         Padding="8,3" Visibility="Collapsed" Click="TitleChat_Click" ToolTip="{local:Tr sidebar.chat_options}">
                     <StackPanel Orientation="Horizontal">
@@ -1188,6 +1196,10 @@
                     </StackPanel>
                 </Border>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <Button x:Name="IntegrationsButton" Style="{StaticResource TitleButton}" Click="Integrations_Click"
+                            ToolTip="{local:Tr mcp.drawer_tip}" AutomationProperties.Name="{local:Tr mcp.header}">
+                        <TextBlock Text="&#xEA86;" Style="{StaticResource RailGlyph}" FontSize="13" />
+                    </Button>
                     <Button x:Name="TerminalButton" Style="{StaticResource TitleButton}" Click="Terminal_Click"
                             ToolTip="{local:Tr rail.terminal_tip}" AutomationProperties.Name="{local:Tr rail.terminal}">
                         <TextBlock Text="&gt;_" Style="{StaticResource RailGlyph}" FontFamily="Consolas" FontSize="13" FontWeight="SemiBold" Margin="0,-2,0,0" />
@@ -1621,6 +1633,11 @@
                                                   ToolTip="{local:Tr composer.reviewer_tip}">
                                         <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE9D5;" Style="{StaticResource RailGlyph}" FontSize="11" Margin="0,0,5,0" /><TextBlock Text="{local:Tr composer.reviewer}" /></StackPanel>
                                     </ToggleButton>
+                                    <ToggleButton x:Name="CodeMcpToggle" Style="{StaticResource ChipToggle}" Click="Integrations_Click" AutomationProperties.Name="{local:Tr mcp.header}"
+                                                  ToolTip="{local:Tr mcp.drawer_tip}">
+                                        <StackPanel Orientation="Horizontal"><TextBlock Text="&#xEA86;" Style="{StaticResource RailGlyph}" FontSize="11" Margin="0,0,4,0" /><TextBlock x:Name="CodeMcpBadge" Text="MCP" /></StackPanel>
+                                    </ToggleButton>
+                                    <WrapPanel x:Name="CodeMcpChips" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed" />
                                 </WrapPanel>
                             </DockPanel>
                         </Grid>
@@ -1757,6 +1774,46 @@
                     </Border>
                 </DockPanel>
             </Border>
+            <!-- Integrations (MainWindow.Mcp.cs): LM Studio-style MCP servers drawer -->
+            <Border x:Name="IntegrationsPanel" Grid.Column="3" Background="{DynamicResource Panel}" Visibility="Collapsed">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="17,17,17,10">
+                        <Button DockPanel.Dock="Left" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Margin="-6,0,4,0"
+                                Click="IntegrationsClose_Click" ToolTip="{local:Tr mcp.close_tip}" AutomationProperties.Name="{local:Tr mcp.close_tip}">
+                            <TextBlock Text="&#xE76C;" Style="{StaticResource RailGlyph}" FontSize="12" />
+                        </Button>
+                        <TextBlock DockPanel.Dock="Left" Text="{local:Tr mcp.header}" Style="{StaticResource SectionHeader}" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <StackPanel DockPanel.Dock="Top" Margin="14,0,14,10">
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="6" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <Button Style="{StaticResource GhostButton}" Padding="10,6" FontSize="11.5" Click="McpAddEdit_Click"
+                                    ToolTip="{local:Tr mcp.add_edit_tip}">
+                                <TextBlock Text="{local:Tr mcp.add_edit_btn}" TextTrimming="CharacterEllipsis" />
+                            </Button>
+                            <Button Grid.Column="2" Style="{StaticResource GhostButton}" Padding="10,6" FontSize="11.5" Click="McpImportLmStudio_Click"
+                                    ToolTip="{local:Tr mcp.import_lms_tip}">
+                                <TextBlock Text="{local:Tr mcp.import_lms_btn}" />
+                            </Button>
+                        </Grid>
+                        <Grid>
+                            <TextBox x:Name="McpFilterBox" Height="30" Padding="10,0" VerticalContentAlignment="Center"
+                                     TextChanged="McpFilter_TextChanged" AutomationProperties.Name="{local:Tr mcp.filter_placeholder}" />
+                            <TextBlock x:Name="McpFilterHint" Text="{local:Tr mcp.filter_placeholder}" Foreground="{DynamicResource Muted}"
+                                       FontSize="12" Margin="12,0,10,0" VerticalAlignment="Center" IsHitTestVisible="False" />
+                        </Grid>
+                    </StackPanel>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="10,0,10,10">
+                        <StackPanel>
+                            <StackPanel x:Name="McpServerList" />
+                            <StackPanel x:Name="McpEmptyState" Margin="12,28,12,12" Visibility="Collapsed">
+                                <TextBlock Text="{local:Tr mcp.empty_title}" FontWeight="SemiBold" FontSize="13" Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center" Margin="0,0,0,6" />
+                                <TextBlock Text="{local:Tr mcp.empty_subtitle}" FontSize="11.5" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" TextAlignment="Center" />
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
             <!-- The right column (the browser aside): one activity dot per visible worker; hovering a dot shows its card (MainWindow.WorkerRail.cs) -->
             <Border x:Name="WorkerRail" Grid.Column="3" Width="44" HorizontalAlignment="Left" Panel.ZIndex="1" Background="{DynamicResource Panel}" Visibility="Collapsed">
                 <StackPanel Margin="0,12,0,0">
@@ -1783,6 +1840,11 @@
                     </ItemsControl>
                     <Button x:Name="RailAddWorker" Style="{StaticResource GhostButton}" Content="+" FontSize="16" Width="28" Height="28" Padding="0,0,0,2" Margin="0,6,0,0"
                             Click="AddWorker_Click" IsEnabled="{Binding IsEnabled, ElementName=AddWorkerButton}" ToolTip="{local:Tr workers.add_worker_tip}" AutomationProperties.Name="{local:Tr workers.add_worker}" />
+                    <Button x:Name="RailUnloadButton" Style="{StaticResource GhostButton}" Width="28" Height="28" Padding="0" Margin="0,6,0,0"
+                            Click="UnloadModels_Click" IsEnabled="False" ToolTipService.ShowOnDisabled="True"
+                            ToolTip="{local:Tr models.unload_tip}" AutomationProperties.Name="{local:Tr models.unload_btn}">
+                        <TextBlock Text="&#xE898;" Style="{StaticResource RailGlyph}" FontSize="11" />
+                    </Button>
                     <Popup x:Name="RailPopup" Placement="Left" AllowsTransparency="True" PopupAnimation="Fade">
                         <Border Width="320" Padding="0,0,6,0" Background="Transparent" MouseEnter="RailPopup_MouseEnter" MouseLeave="RailHover_MouseLeave">
                             <ContentControl x:Name="RailCard" ContentTemplate="{StaticResource RailCardTemplate}" />
@@ -1888,6 +1950,11 @@
                                                 AutomationProperties.Name="{local:Tr composer.image_gen_settings_name}"><TextBlock Text="▾" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" /></Button>
                                     </StackPanel>
                                 </ToggleButton>
+                                <ToggleButton x:Name="ChatMcpToggle" Style="{StaticResource ChipToggle}" Click="Integrations_Click" AutomationProperties.Name="{local:Tr mcp.header}"
+                                              ToolTip="{local:Tr mcp.drawer_tip}">
+                                    <StackPanel Orientation="Horizontal"><TextBlock Text="&#xEA86;" Style="{StaticResource RailGlyph}" FontSize="11" Margin="0,0,4,0" /><TextBlock x:Name="ChatMcpBadge" Text="MCP" /></StackPanel>
+                                </ToggleButton>
+                                <WrapPanel x:Name="ChatMcpChips" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed" />
                             </WrapPanel>
                         </DockPanel>
                     </Grid>

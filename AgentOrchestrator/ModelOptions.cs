@@ -25,7 +25,9 @@ internal static class ModelOptions
     // What the window calls each option; the config key stays in the tooltip.
     private static readonly Dictionary<string, string> Labels = new()
     {
-        ["gguf_variant"] = "Quantization", ["max_seq_length"] = "Context length", ["cache_type_kv"] = "KV cache type", ["n_parallel"] = "Parallel slots",
+        ["gguf_variant"] = "Quantization", ["max_seq_length"] = "Context length", ["cache_type_kv"] = "KV cache type",
+        ["n_parallel"] = "Parallel slots", ["moe_override_tensor"] = "Tensor offload (-ot)", ["fit_memory"] = "Auto-fit VRAM (--fit)",
+        ["lora_path"] = "LoRA adapter path",
         ["n_batch"] = "Batch size", ["n_ubatch"] = "Micro-batch size", ["ctx_checkpoints"] = "Context checkpoints", ["cache_ram"] = "Prompt cache (MiB)",
         ["load_mode"] = "Memory mapping", ["gpu_memory_mode"] = "GPU memory mode", ["gpu_layers"] = "GPU layers", ["n_cpu_moe"] = "MoE layers on CPU",
         ["tensor_split"] = "Tensor split", ["gpu_ids"] = "GPU IDs", ["tensor_parallel"] = "Tensor parallel", ["speculative_type"] = "Speculative decoding",
@@ -35,7 +37,9 @@ internal static class ModelOptions
         ["top_p"] = "Top P", ["top_k"] = "Top K", ["min_p"] = "Min P", ["repetition_penalty"] = "Repetition penalty", ["presence_penalty"] = "Presence penalty",
         ["frequency_penalty"] = "Frequency penalty", ["max_tokens"] = "Max tokens", ["seed"] = "Seed", ["stop"] = "Stop strings",
         ["enable_thinking"] = "Thinking", ["reasoning_effort"] = "Reasoning effort", ["timeout_seconds"] = "Timeout (seconds)", ["max_tool_call_chars"] = "Max tool call (characters)",
-        ["max_tool_steps"] = "Tool calls per reply", ["reasoning_max_tokens"] = "Thinking budget (API)", ["send_extra_body"] = "Send all sampling (API)",
+        ["max_tool_steps"] = "Tool calls per reply", ["reasoning_max_tokens"] = "Thinking budget (API)", ["send_extra_body"] = "Send all sampling (API)", ["compact_at"] = "Auto-compact at",
+        ["engine_type"] = "Inference engine", ["strata_ple_io"] = "PLE expert I/O", ["strata_vram_reserve_mib"] = "VRAM reserve (MiB)",
+        ["strata_kv_type"] = "Strata KV precision", ["strata_enable_mtp"] = "Enable MTP drafting", ["strata_enable_vision"] = "Enable Vision sidecar",
     };
 
     // What each option does, for its hover tip in the worker settings (about 20 words; the tip adds the default shown).
@@ -53,6 +57,9 @@ internal static class ModelOptions
         ["gpu_memory_mode"] = "Auto lets the server decide how much of the model goes on the GPU; manual uses the GPU layer count below.",
         ["gpu_layers"] = "How many of the model's layers run on the GPU; the rest run on the CPU, much slower. -1 fits as many as possible.",
         ["n_cpu_moe"] = "For mixture-of-experts models: expert layers kept on the CPU, freeing VRAM for context at some cost in speed.",
+        ["moe_override_tensor"] = "Tensor regex offload (-ot), e.g. experts_cpu or .ffn_.*_exps.=CPU, keeping dense/attention weights on GPU and MoE experts in RAM.",
+        ["fit_memory"] = "Lets llama-server automatically probe free VRAM and fit GPU layers and context (--fit on) instead of failing on tight cards.",
+        ["lora_path"] = "Optional path to an auxiliary LoRA adapter GGUF loaded alongside the base model (--lora).",
         ["tensor_split"] = "With several GPUs: how much of the model each one holds, as shares, for example 3,1 for a three-to-one split.",
         ["gpu_ids"] = "Which GPUs the model may use, by number. Empty uses every GPU the server can see.",
         ["tensor_parallel"] = "With several GPUs: splits every layer across them instead of giving each GPU whole layers. Can be faster on fast links.",
@@ -82,7 +89,14 @@ internal static class ModelOptions
         ["max_tool_call_chars"] = "The longest tool call (such as a file write) the model may send, in characters. Past it the call is cut off and the model is told to send the work in smaller pieces. Stops a model looping inside one call. About 60000 suits a small model; empty or 0 = no limit.",
         ["max_tool_steps"] = "How many tool calls (reads, edits, commands, searches) the model may make in one reply before it is stopped. Raise it for long jobs; each call costs a round trip.",
         ["reasoning_max_tokens"] = "The most tokens an API model may spend thinking in one reply, sent as reasoning.max_tokens (OpenRouter). Caps cost and wait; replaces Reasoning effort when set.",
-        ["send_extra_body"] = "Also send Top K, Min P, Repetition penalty and the Thinking switch to the API. OpenRouter and llama.cpp-style servers take them; some providers reject unknown fields."
+        ["send_extra_body"] = "Also send Top K, Min P, Repetition penalty and the Thinking switch to the API. OpenRouter and llama.cpp-style servers take them; some providers reject unknown fields.",
+        ["compact_at"] = "Share of the context window (0.50 to 0.95) that triggers automatic saving of working state to disk and context compaction. Empty uses 0.80 up to 32K or 0.85 above.",
+        ["engine_type"] = "Runtime backend that executes this local model: auto detects .strata bundles vs .gguf files, or pin llama_cpp / strata.",
+        ["strata_ple_io"] = "How Strata Engine streams PLE experts from disk/RAM: direct (NVMe DirectStorage), mmap (OS page cache), or ram (RAM pinned).",
+        ["strata_vram_reserve_mib"] = "GPU memory kept free for Windows display and CUDA overhead (in MiB). 768 MiB fits 8 GB cards safely.",
+        ["strata_kv_type"] = "Strata KV cache quantization: int8 halves context VRAM on tight cards; fp16 keeps full KV precision.",
+        ["strata_enable_mtp"] = "Attach the companion *-MTP.strata sidecar for multi-token speculative drafting when present.",
+        ["strata_enable_vision"] = "Attach the companion *-Vision.strata projector for image inputs when present."
     };
 
     private static readonly string[] CacheTypes = ["f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl", "f32"];
@@ -103,6 +117,8 @@ internal static class ModelOptions
         new("gpu_memory_mode", "auto_load", Kind.Choice, "manual uses the GPU layer count", Choices: ["auto", "manual"]),
         new("gpu_layers", "auto_load", Kind.Int, "Layers on the GPU; -1 = fit", -1, Big),
         new("n_cpu_moe", "auto_load", Kind.Int, "MoE expert layers kept on the CPU", 0, Big, Default: "0"),
+        new("moe_override_tensor", "auto_load", Kind.Text, "Tensor offload override (-ot), e.g. experts_cpu or .ffn_.*_exps.=CPU"),
+        new("fit_memory", "auto_load", Kind.Bool, "Auto-fit layers and context into free VRAM (--fit on)"),
         new("tensor_split", "auto_load", Kind.NumberList, "Share per GPU, comma separated, e.g. 3,1"),
         new("gpu_ids", "auto_load", Kind.IntList, "GPUs to use, comma separated, e.g. 0,1"),
         new("tensor_parallel", "auto_load", Kind.Bool, "Split each layer across the GPUs"),
@@ -115,6 +131,7 @@ internal static class ModelOptions
         new("mmproj_offload", "auto_load", Kind.Bool, "Run the vision projector on the GPU: faster images, about 1 GB more VRAM"),
         new("cpu_fallback", "auto_load", Kind.Bool, "Load on the CPU when the GPU is short of memory"),
         new("chat_template_override", "auto_load", Kind.Multiline, "Jinja chat template used instead of the model's own"),
+        new("lora_path", "auto_load", Kind.Text, "Optional auxiliary LoRA adapter GGUF path (--lora)"),
         new("llama_extra_args", "auto_load", Kind.ArgList, "Extra llama-server arguments, e.g. --flash-attn on. Quote a path with spaces"),
         // Sampling defaults are llama-server's own, so writing one changes nothing.
         new("temperature", "sampling", Kind.Number, "0 to 2", 0, 2, Default: "0.8"),
@@ -134,10 +151,30 @@ internal static class ModelOptions
         new("max_tool_steps", "role", Kind.Int, "Tool calls in one reply before it stops; empty = 100 for API models, else the app's setting (30)", 1, 10000),
         new("reasoning_max_tokens", "sampling", Kind.Int, "API models: most tokens spent thinking per reply (OpenRouter reasoning.max_tokens)", 1, Big),
         new("send_extra_body", "role", Kind.Bool, "API models: also send Top K, Min P, Repetition penalty and Thinking; empty = off"),
+        new("compact_at", "role", Kind.Number, "0.50 to 0.95; empty = 0.80 (<=32K) / 0.85 (>32K)", 0.50, 0.95),
+        new("engine_type", "auto_load", Kind.Choice, "Backend runtime (auto, llama_cpp, strata)", Choices: ["auto", "llama_cpp", "strata"]),
+        new("strata_ple_io", "auto_load", Kind.Choice, "Strata PLE streaming I/O mode", Choices: ["direct", "mmap", "ram"]),
+        new("strata_vram_reserve_mib", "auto_load", Kind.Int, "Strata VRAM reserve in MiB (e.g. 768)", 0, 32768),
+        new("strata_kv_type", "auto_load", Kind.Choice, "Strata KV cache precision", Choices: ["int8", "fp16"]),
+        new("strata_enable_mtp", "auto_load", Kind.Bool, "Use *-MTP.strata sidecar for speculative drafting"),
+        new("strata_enable_vision", "auto_load", Kind.Bool, "Use *-Vision.strata sidecar for multimodal inputs"),
     ];
 
     // Options that only mean something for a remote API model: the window hides them for a local one.
     public static readonly HashSet<string> ApiOnly = ["reasoning_max_tokens", "send_extra_body"];
+
+    // Options specific to Strata Engine (.strata composite models).
+    public static readonly HashSet<string> StrataOnly =
+        ["strata_ple_io", "strata_vram_reserve_mib", "strata_kv_type", "strata_enable_mtp", "strata_enable_vision"];
+
+    // Load options specific to llama.cpp GGUF execution (hidden when Strata Engine is selected).
+    public static readonly HashSet<string> LlamaCppOnly =
+    [
+        "cache_type_kv", "gpu_memory_mode", "fit_memory", "gpu_layers", "n_cpu_moe", "moe_override_tensor",
+        "mmproj_offload", "ctx_checkpoints", "cache_ram", "speculative_type", "spec_draft_n_max",
+        "spec_draft_cache_type", "n_batch", "n_ubatch", "tensor_parallel", "tensor_split",
+        "load_mode", "lora_path", "llama_extra_args",
+    ];
 
     private static JsonObject? Container(JsonObject role, string target, bool create)
     {
@@ -215,6 +252,15 @@ internal static class ModelOptions
     public static Dictionary<string, string> Defaults(IReadOnlyDictionary<string, string>? meta, bool load, IReadOnlyDictionary<string, string>? inherited = null)
     {
         var defaults = All.Where(o => o.Default is not null && (load || o.Target != "auto_load")).ToDictionary(o => o.Key, o => o.Default!);
+        if (load && meta?.ContainsKey("strata.primary") == true)
+        {
+            defaults["engine_type"] = "auto";
+            defaults["strata_ple_io"] = "direct";
+            defaults["strata_vram_reserve_mib"] = "768";
+            defaults["strata_kv_type"] = "int8";
+            defaults["strata_enable_mtp"] = "on";
+            defaults["strata_enable_vision"] = meta.ContainsKey("strata.vision") ? "on" : "off";
+        }
         if (load && ModelContext(meta) is { } context)
             defaults["max_seq_length"] = Math.Min(context, ContextCap).ToString(CultureInfo.InvariantCulture);
         foreach (var (gguf, key) in new[] { ("temp", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"), ("min_p", "min_p"), ("penalty_repeat", "repetition_penalty") })
@@ -418,5 +464,16 @@ internal static class ModelOptions
         copy.ModelOptions["top_k"] = "6";
         Check(string.Join(",", Effective(worker).OrderBy(p => p.Key).Select(p => $"{p.Key}={p.Value}")) == "enable_thinking=off,temperature=0.4,top_k=5",
             "custom worker options: " + string.Join(",", Effective(worker)));
+
+        var strataMeta = new Dictionary<string, string>
+        {
+            ["general.architecture"] = "qwen4exp", ["qwen4exp.context_length"] = "262144",
+            ["strata.primary"] = "C:\\Strata\\Models\\Qwen4-35B-A3B-Compact.strata",
+            ["strata.vision"] = "C:\\Strata\\Models\\Qwen4-35B-A3B-Vision.strata",
+        };
+        var strataDefaults = Defaults(strataMeta, load: true);
+        Check(strataDefaults["engine_type"] == "auto" && strataDefaults["strata_ple_io"] == "direct" && strataDefaults["strata_vram_reserve_mib"] == "768" &&
+              strataDefaults["strata_kv_type"] == "int8" && strataDefaults["strata_enable_mtp"] == "on" && strataDefaults["strata_enable_vision"] == "on" &&
+              strataDefaults["max_seq_length"] == "32768", "strata defaults: " + string.Join(" ", strataDefaults));
     }
 }

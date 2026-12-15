@@ -281,6 +281,10 @@ public static class ConfigAndRoles
             model = "";
         }
 
+        var compactAt = ToolSchema.Double(settings, "compact_at") ?? ToolSchema.Double(config, "compact_at");
+        if (compactAt is double cr)
+            compactAt = double.IsFinite(cr) && cr > 0 ? Math.Clamp(cr, 0.50, 0.95) : null;
+
         var endpoint = new RoleEndpointConfig
         {
             BaseUrl = baseUrl,
@@ -297,6 +301,8 @@ public static class ConfigAndRoles
             Title = DisplayName(config, role),
             PonytailLevel = config["ponytail"]?.ToString(),
             WorkflowRoot = workflowRoot,
+            CompactAt = compactAt,
+            WorkingStatePath = config["_working_state_path"]?.ToString(),
         };
 
         var client = new ApiClient(endpoint, sink);
@@ -619,8 +625,18 @@ public static class ImageAndExtras
             {
                 try
                 {
-                    if (LlamaManager.VisionProjector(LlamaManager.GgufFile(load)) is null)
+                    if (LlamaManager.IsStrataModel(load))
+                    {
+                        var strataEnable = (load["strata_enable_vision"]?.ToString() ?? "on").Trim().ToLowerInvariant();
+                        if (strataEnable is "off" or "false" or "0")
+                            return "Vision sidecar is turned off in Strata settings";
+                        if (StrataPackageResolver.ResolvePackage(load)?.VisionPath is null)
+                            return "the Strata model has no vision sidecar (*-Vision.strata)";
+                    }
+                    else if (LlamaManager.VisionProjector(LlamaManager.GgufFile(load)) is null)
+                    {
                         return "the model has no vision projector (mmproj) file";
+                    }
                 }
                 catch (WorkflowException) { }
             }
@@ -855,6 +871,20 @@ public static class ImageAndExtras
         var distinctNames = names.Distinct(StringComparer.Ordinal).ToList();
         var activeTools = distinctNames.Select(n => ExtraTools[n]).ToList();
         var activeHandlers = distinctNames.ToDictionary(n => n, n => handlers[n], StringComparer.Ordinal);
+
+        var (mcpTools, mcpHandlers, mcpNote) = Mcp.McpManager.Shared.BuildToolsetForRequest(
+            request,
+            distinctNames.ToHashSet(StringComparer.OrdinalIgnoreCase),
+            sink);
+        if (mcpTools.Count > 0)
+        {
+            activeTools.AddRange(mcpTools);
+            foreach (var kv in mcpHandlers)
+                activeHandlers[kv.Key] = kv.Value;
+            if (!string.IsNullOrWhiteSpace(mcpNote))
+                notes.Add(mcpNote);
+        }
+
         var fullNote = notes.Count > 0 ? "\n\n" + string.Join("\n\n", notes) : "";
         return (activeTools, activeHandlers, fullNote);
     }
@@ -883,10 +913,14 @@ public static class CompactionService
         bool force = false,
         string focus = "",
         string? workflowRoot = null,
+        string? workingStatePath = null,
         CancellationToken ct = default)
     {
         var summary = request["summary"]?.ToString() ?? "";
         var covered = ConfigAndRoles.TryInt(request["summary_covers"]) ?? 0;
+        var wsPath = string.IsNullOrWhiteSpace(workingStatePath)
+            ? config["_working_state_path"]?.ToString()
+            : workingStatePath;
         var full = ContextAndHistory.WithSummary(messages, summary);
 
         var sizes = new List<(int Window, string Role, ApiClient Client, JsonObject Sampling)>();
@@ -902,7 +936,11 @@ public static class CompactionService
             sizes.Add((32768, roles[0], c, s));
         }
         if (sizes.Count == 0)
+        {
+            if (!string.IsNullOrEmpty(wsPath) && File.Exists(wsPath))
+                WorkingMemoryStore.RehydrateMessages(full, wsPath);
             return full;
+        }
 
         var chosen = sizes.MinBy(s => s.Window);
         var nCtx = chosen.Window;
@@ -910,17 +948,25 @@ public static class CompactionService
         var room = Math.Max(nCtx - maxTok, nCtx / 2);
 
         int SizeTokens(IReadOnlyList<EngineMessage> hist) =>
-            ContextAndHistory.EstimateTokens([new EngineMessage { Role = "system", Content = system }, .. hist], tools);
+            ContextAndHistory.EstimateTokens([new EngineMessage { Role = "system", Content = system }, .. hist], tools, chosen.Client.CalibratedCharsPerToken);
 
         var before = SizeTokens(full);
-        if (before <= ContextAndHistory.CompactLimit(nCtx, maxTok) && !force)
+        if (before <= ContextAndHistory.CompactLimit(nCtx, maxTok, chosen.Client.CompactAt) && !force)
+        {
+            if (!string.IsNullOrEmpty(wsPath) && File.Exists(wsPath))
+                WorkingMemoryStore.RehydrateMessages(full, wsPath);
             return full;
+        }
 
         var keep = force ? 1
             : messages.Count >= 3 && messages[^2].Role == "assistant"
               && ContextAndHistory.EstimateTokens(messages[^2..]) <= (int)(0.2 * room) ? 2 : 1;
         if (messages.Count <= keep)
+        {
+            if (!string.IsNullOrEmpty(wsPath) && File.Exists(wsPath))
+                WorkingMemoryStore.RehydrateMessages(full, wsPath);
             return full;
+        }
 
         var earlier = messages[..^keep];
         var kept = messages[^keep..];
@@ -939,6 +985,11 @@ public static class CompactionService
             quiet["enable_thinking"] = false;
 
             var model = await LlamaManager.EnsureModelAsync(chosen.Client, chosen.Role, sink, ct).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(wsPath) && earlier.Count >= 1)
+            {
+                var goal = messages.FirstOrDefault(m => m.Role == "user")?.Content;
+                await WorkingMemoryStore.FlushAsync(chosen.Client, model, earlier, chosen.Sampling, wsPath, goal, sink, ct).ConfigureAwait(false);
+            }
             var reply = await chosen.Client.CompleteAsync(
                 model,
                 [
@@ -948,6 +999,7 @@ public static class CompactionService
                 quiet,
                 tools: null,
                 eventsEnabled: false,
+                allowAutoCompact: false,
                 ct: ct).ConfigureAwait(false);
             text = ReasoningUtils.AnswerText(reply.Content, reply.ReasoningContent);
         }
@@ -964,6 +1016,9 @@ public static class CompactionService
         }
 
         var compacted = ContextAndHistory.WithSummary(kept, text);
+        if (!string.IsNullOrEmpty(wsPath) && File.Exists(wsPath))
+            WorkingMemoryStore.RehydrateMessages(compacted, wsPath);
+
         var after = SizeTokens(compacted);
         sink.Log($"[{who}] conversation summarized: {before} -> {after} tokens");
         sink.Emit("history_compacted", new JsonObject
@@ -990,7 +1045,7 @@ public static class CompactionService
         if (messages.Count < 2)
             return "Nothing to compact yet: the conversation has no earlier messages.";
         var full = ContextAndHistory.WithSummary(messages, request["summary"]?.ToString() ?? "");
-        var result = await CompactConversationAsync(config, [role], "", messages, null, request, sink, force: true, focus, workflowRoot, ct).ConfigureAwait(false);
+        var result = await CompactConversationAsync(config, [role], "", messages, null, request, sink, force: true, focus, workflowRoot, ct: ct).ConfigureAwait(false);
         if (result.Count == full.Count && result.Zip(full).All(p => p.First.Role == p.Second.Role && p.First.Content == p.Second.Content))
             return "The conversation could not be compacted (the summary call failed); it was left as it was.";
         var before = ContextAndHistory.EstimateTokens(full);

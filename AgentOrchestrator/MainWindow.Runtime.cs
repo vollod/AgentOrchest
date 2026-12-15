@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using Microsoft.Win32;
@@ -45,9 +47,44 @@ public partial class MainWindow
         SettingHintsLabel.Text = hide ? Loc.T("settings.hints_show") : Loc.T("settings.hints_hide");
     }
 
-    // Why a run can't start yet: llama-server has not been downloaded, or is being updated; null when it can.
+    // True when at least one active local role uses Strata Engine and none require llama-server.exe.
+    private bool ActiveRolesUseStrataOnly()
+    {
+        try
+        {
+            var path = ActiveConfigPath();
+            if (!File.Exists(path))
+                return false;
+            if (JsonNode.Parse(File.ReadAllText(path))?["roles"] is not JsonObject roles)
+                return false;
+            var hasStrata = false;
+            foreach (var (_, node) in roles)
+            {
+                if (node is not JsonObject r || r["same_as"] is not null)
+                    continue;
+                if (r["base_url"]?.ToString() is { Length: > 0 })
+                    continue;
+                var load = r["auto_load"] as JsonObject;
+                if (load?["model_path"]?.ToString() is not { Length: > 0 })
+                    continue;
+                if (Engine.LlamaManager.IsStrataModel(load))
+                    hasStrata = true;
+                else
+                    return false;
+            }
+            return hasStrata;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    // Why a run can't start yet: neither llama-server nor a needed Strata runtime is available, or llama-server is updating; null when ready.
     private string? RuntimeRefusal => _llamaDownload is not null ? Loc.T("runtime.updating")
-        : File.Exists(LauncherLogic.LlamaServerPath) ? null : Loc.T("runtime.download_first");
+        : File.Exists(LauncherLogic.LlamaServerPath) ? null
+        : ActiveRolesUseStrataOnly() && Engine.StrataBackend.FindRuntime() is not null ? null
+        : Loc.T("runtime.download_first");
 
     // False, with a toast, when RuntimeRefusal has a reason.
     private bool RuntimeReady()
@@ -106,8 +143,11 @@ public partial class MainWindow
             return;
         }
         _llamaPorts.Clear();
+        _llamaLast.Clear();
+        Engine.LlamaManager.UnloadModels();
         if (LauncherLogic.StopLlamaServer(_llamaStateFile))
-            Log("Stopped the local llama-server.");
+            Log("Stopped local inference server.");
+        _ = Dispatcher.BeginInvoke(RefreshChatInput);
     }
 
     private void RefreshLlamaStatus()

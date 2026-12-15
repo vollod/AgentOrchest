@@ -101,10 +101,11 @@ public static class ContextAndHistory
         @"^(\w+): ",
         RegexOptions.Multiline | RegexOptions.Compiled);
 
-    public static int CompactLimit(int nCtx, int? maxTokens)
+    public static int CompactLimit(int nCtx, int? maxTokens, double? compactRatio = null)
     {
+        var ratio = WorkflowConstants.EffectiveCompactRatio(nCtx, compactRatio);
         var floor = Math.Min(maxTokens ?? WorkflowConstants.ReplyFloor, WorkflowConstants.ReplyFloor);
-        return (int)Math.Min(WorkflowConstants.CompactAt * nCtx, nCtx - floor);
+        return (int)Math.Min(ratio * nCtx, nCtx - floor);
     }
 
     public static string SummarySystem(string task, string? workflowRoot = null) =>
@@ -125,9 +126,10 @@ public static class ContextAndHistory
         return render[..head] + "\n\n...[trimmed]...\n\n" + render[^(limit - head)..];
     }
 
-    public static int EstimateTokens(IReadOnlyList<EngineMessage> messages, JsonArray? tools = null)
+    public static (int TextChars, int ImageCount) MeasureTextCharsAndImages(IReadOnlyList<EngineMessage> messages, JsonArray? tools = null)
     {
         var chars = tools is not null ? tools.ToJsonString().Length : 0;
+        var images = 0;
         foreach (var m in messages)
         {
             chars += m.Content.Length;
@@ -138,9 +140,19 @@ public static class ContextAndHistory
                 chars += arr.ToJsonString().Length;
             }
             if (m.Images is { Count: > 0 })
-                chars += (int)(WorkflowConstants.ImageTokens * 3.5) * m.Images.Count;
+                images += m.Images.Count;
         }
-        return (int)(chars / 3.5);
+        return (chars, images);
+    }
+
+    public static int EstimateTokens(IReadOnlyList<EngineMessage> messages, JsonArray? tools = null) =>
+        EstimateTokens(messages, tools, 3.5);
+
+    public static int EstimateTokens(IReadOnlyList<EngineMessage> messages, JsonArray? tools, double charsPerToken)
+    {
+        var (textChars, images) = MeasureTextCharsAndImages(messages, tools);
+        var cpt = double.IsFinite(charsPerToken) ? Math.Clamp(charsPerToken, 1.5, 4.5) : 3.5;
+        return (int)(textChars / cpt) + images * WorkflowConstants.ImageTokens;
     }
 
     public static string RenderHistory(IReadOnlyList<EngineMessage> messages)

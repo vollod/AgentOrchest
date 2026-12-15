@@ -15,6 +15,7 @@ public sealed class LlamaServerEntry
 {
     public int Pid { get; set; }
     public int Port { get; set; }
+    public string Engine { get; set; } = "llama_cpp";
     public string Signature { get; set; } = "";
     public List<string> Args { get; set; } = [];
     public string ModelFile { get; set; } = "";
@@ -58,6 +59,46 @@ public static class LlamaManager
     private static readonly ConcurrentDictionary<string, ApiClient> LoadedByRun = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HttpClient HealthHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
     private static readonly JsonSerializerOptions JsonWeb = new(JsonSerializerDefaults.Web);
+    private static readonly IInferenceBackend LlamaCppEngine = new LlamaCppBackend();
+    private static readonly IInferenceBackend StrataEngineBackend = new StrataBackend();
+
+    public static IInferenceBackend BackendFor(EngineType kind) =>
+        kind == EngineType.Strata ? StrataEngineBackend : LlamaCppEngine;
+
+    public static bool IsStrataModel(JsonObject? autoLoad, string? resolvedModelFile = null) =>
+        ResolveEngineType(autoLoad, resolvedModelFile) == EngineType.Strata;
+
+    public static EngineType ResolveEngineType(JsonObject? autoLoad, string? resolvedModelFile = null)
+    {
+        var configured = (autoLoad?["engine_type"]?.ToString() ?? "auto").Trim().ToLowerInvariant();
+        if (configured is "strata" or "strata_engine")
+            return EngineType.Strata;
+        if (configured is "llama_cpp" or "llama.cpp" or "llamacpp")
+            return EngineType.LlamaCpp;
+
+        if (StrataPackageResolver.IsStrataPath(resolvedModelFile)
+            || StrataPackageResolver.IsStrataPath(autoLoad?["gguf_file"]?.ToString())
+            || StrataPackageResolver.IsStrataPath(autoLoad?["model_path"]?.ToString()))
+            return EngineType.Strata;
+
+        var dirs = Environment.GetEnvironmentVariable("AGENT_ORCHESTRATOR_GGUF_DIRS");
+        if (StrataPackageResolver.ResolvePackage(autoLoad, dirs) is not null)
+            return EngineType.Strata;
+
+        if (!string.IsNullOrEmpty(resolvedModelFile) && File.Exists(resolvedModelFile) &&
+            resolvedModelFile.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var arch = ReadGgufMetadata(resolvedModelFile).GetValueOrDefault("general.architecture")?.ToString() ?? "";
+                if (arch.Contains("qwen4exp", StringComparison.OrdinalIgnoreCase) || arch.StartsWith("strata", StringComparison.OrdinalIgnoreCase))
+                    return EngineType.Strata;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException) { }
+        }
+
+        return EngineType.LlamaCpp;
+    }
 
     public static string LlamaPath(string suffix) =>
         Path.Combine(Path.GetTempPath(), $"agent-orchestrator-llama{suffix}");
@@ -93,7 +134,7 @@ public static class LlamaManager
             {
                 list = [];
             }
-            return live ? list.Where(s => LlamaAlive(s.Pid)).ToList() : list;
+            return live ? list.Where(IsServerAlive).ToList() : list;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -111,6 +152,32 @@ public static class LlamaManager
         else if (File.Exists(path))
         {
             try { File.Delete(path); } catch (IOException) { }
+        }
+    }
+
+    public static bool IsServerAlive(LlamaServerEntry server)
+    {
+        if (string.Equals(server.Engine, "strata", StringComparison.OrdinalIgnoreCase))
+            return StrataAlive(server.Pid);
+        return LlamaAlive(server.Pid);
+    }
+
+    public static bool StrataAlive(int pid)
+    {
+        if (pid <= 0)
+            return false;
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            if (proc.HasExited)
+                return false;
+            var pname = proc.ProcessName;
+            return pname.Contains("strata", StringComparison.OrdinalIgnoreCase)
+                || pname.StartsWith("python", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return false;
         }
     }
 
@@ -155,7 +222,7 @@ public static class LlamaManager
                 kept.Add(server);
                 continue;
             }
-            if (LlamaAlive(server.Pid))
+            if (IsServerAlive(server))
             {
                 stopped = true;
                 try
@@ -356,6 +423,19 @@ public static class LlamaManager
                 : Math.Min(Convert.ToInt32(Get("context_length") ?? 0), 32768);
             var ngl = int.TryParse(Arg("-ngl"), out var argNgl) && argNgl >= 0 ? argNgl : layers;
             var weights = (double)size * Math.Min(ngl, layers) / Math.Max(layers, 1);
+            if (Convert.ToInt32(Get("expert_count") ?? 0) > 0)
+            {
+                var ot = Arg("-ot");
+                var nCpuMoe = int.TryParse(Arg("--n-cpu-moe"), out var cm) && cm > 0 ? Math.Min(cm, layers) : 0;
+                if (!string.IsNullOrEmpty(ot) && ot.Contains("exps", StringComparison.OrdinalIgnoreCase) && ot.Contains("CPU", StringComparison.OrdinalIgnoreCase))
+                    nCpuMoe = layers;
+                if (nCpuMoe > 0)
+                {
+                    var onGpuLayers = Math.Min(ngl, layers);
+                    weights -= (double)size * 0.85 * Math.Min(nCpuMoe, onGpuLayers) / Math.Max(layers, 1);
+                    if (weights < 0) weights = 0;
+                }
+            }
 
             var kBytes = KvBytes.GetValueOrDefault(Arg("--cache-type-k"), 2.0);
             var vBytes = KvBytes.GetValueOrDefault(Arg("--cache-type-v"), 2.0);
@@ -405,7 +485,9 @@ public static class LlamaManager
     public static bool NotWeights(string path)
     {
         var name = Path.GetFileName(path).ToLowerInvariant();
-        if (name.Contains("mmproj", StringComparison.Ordinal))
+        if (name.Contains("mmproj", StringComparison.Ordinal)
+            || StrataPackageResolver.IsPleSidecarGguf(path)
+            || StrataPackageResolver.IsAuxiliaryStrataFile(path))
             return true;
         if (!name.Contains("mtp", StringComparison.Ordinal) && !name.Contains("draft", StringComparison.Ordinal) && !name.Contains("imatrix", StringComparison.Ordinal))
             return false;
@@ -422,11 +504,86 @@ public static class LlamaManager
         }
     }
 
+    public static string ValidateModelFile(string modelFile)
+    {
+        if (string.IsNullOrWhiteSpace(modelFile) || !File.Exists(modelFile))
+            throw new WorkflowException($"GGUF model file not found: {modelFile}");
+
+        var normalized = Path.GetFullPath(modelFile);
+        var fileName = Path.GetFileName(normalized);
+        var match = SplitCountRegex.Match(fileName);
+        if (match.Success && int.TryParse(match.Groups[1].Value, out var partNo) && int.TryParse(match.Groups[2].Value, out var totalParts) && totalParts > 1)
+        {
+            var dir = Path.GetDirectoryName(normalized) ?? "";
+            var stem = fileName[..match.Index];
+            if (partNo != 1)
+                normalized = Path.Combine(dir, $"{stem}-00001-of-{totalParts:D5}.gguf");
+
+            var missing = new List<string>();
+            for (var i = 1; i <= totalParts; i++)
+            {
+                var shardPath = Path.Combine(dir, $"{stem}-{i:D5}-of-{totalParts:D5}.gguf");
+                if (!File.Exists(shardPath))
+                    missing.Add(Path.GetFileName(shardPath));
+            }
+            if (missing.Count > 0)
+            {
+                var shown = string.Join(", ", missing.Take(4));
+                var more = missing.Count > 4 ? $" (+{missing.Count - 4} more)" : "";
+                throw new WorkflowException($"Incomplete split GGUF model '{fileName}': missing shard(s) {shown}{more}. Download all {totalParts} parts before loading.");
+            }
+        }
+
+        try
+        {
+            var meta = ReadGgufMetadata(normalized);
+            var genType = meta.GetValueOrDefault("general.type")?.ToString() ?? "";
+            if (!string.IsNullOrEmpty(genType) && !genType.Equals("model", StringComparison.OrdinalIgnoreCase))
+                throw new WorkflowException($"'{Path.GetFileName(normalized)}' is an auxiliary GGUF (general.type={genType}), not a runnable base model.");
+
+            var arch = meta.GetValueOrDefault("general.architecture")?.ToString() ?? "";
+            if (arch.EndsWith("-assistant", StringComparison.Ordinal))
+                throw new WorkflowException($"'{Path.GetFileName(normalized)}' is an auxiliary draft/MTP head ({arch}), not a base model.");
+
+            if (meta.TryGetValue("split.count", out var scObj) && scObj is not null)
+            {
+                var sc = Convert.ToInt32(scObj);
+                if (sc > 1 && !SplitCountRegex.IsMatch(Path.GetFileName(normalized)))
+                    throw new WorkflowException($"'{Path.GetFileName(normalized)}' declares split.count={sc} but does not match *-00001-of-{sc:D5}.gguf.");
+            }
+        }
+        catch (WorkflowException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or FormatException or InvalidCastException)
+        {
+            throw new WorkflowException($"Could not read GGUF header for '{Path.GetFileName(normalized)}': {ex.Message}");
+        }
+
+        return normalized;
+    }
+
+    public static string ResolveModelFile(JsonObject autoLoad)
+    {
+        var dirs = Environment.GetEnvironmentVariable("AGENT_ORCHESTRATOR_GGUF_DIRS");
+        if (StrataPackageResolver.ResolvePackage(autoLoad, dirs) is { } strataPkg)
+            return strataPkg.PrimaryPath;
+        var explicitPath = autoLoad["gguf_file"]?.GetValue<string>();
+        if (!string.IsNullOrEmpty(explicitPath) && StrataPackageResolver.IsStrataPath(explicitPath))
+        {
+            if (File.Exists(explicitPath))
+                return Path.GetFullPath(explicitPath);
+            throw new WorkflowException($"Strata model file not found: {explicitPath}");
+        }
+        return GgufFile(autoLoad);
+    }
+
     public static string GgufFile(JsonObject autoLoad)
     {
         var explicitPath = autoLoad["gguf_file"]?.GetValue<string>();
-        if (!string.IsNullOrEmpty(explicitPath) && File.Exists(explicitPath) && !NotWeights(explicitPath))
-            return explicitPath;
+        if (!string.IsNullOrEmpty(explicitPath) && !StrataPackageResolver.IsStrataPath(explicitPath) && File.Exists(explicitPath) && !NotWeights(explicitPath))
+            return ValidateModelFile(explicitPath);
 
         var repo = autoLoad["model_path"]?.GetValue<string>() ?? throw new WorkflowException("auto_load.model_path is missing");
         var hub = Environment.GetEnvironmentVariable("HF_HUB_CACHE");
@@ -474,8 +631,8 @@ public static class LlamaManager
             ? []
             : found.Where(p => Path.GetFileName(p).ToLowerInvariant().Contains(variant, StringComparison.Ordinal)).ToList();
 
-        if (preferred.Count > 0) return preferred[0];
-        if (found.Count > 0) return found[0];
+        if (preferred.Count > 0) return ValidateModelFile(preferred[0]);
+        if (found.Count > 0) return ValidateModelFile(found[0]);
 
         throw new WorkflowException(
             $"No GGUF file for {repo} in {string.Join(", ", roots.Select(r => r.Dir))}. " +
@@ -605,14 +762,44 @@ public static class LlamaManager
         }
 
         AddOpt("n_cpu_moe", "--n-cpu-moe", n => n is JsonValue v && v.TryGetValue<int>(out var i) && i > 0 ? i.ToString() : null);
+        AddOpt("moe_override_tensor", "-ot", n =>
+        {
+            var raw = (n as JsonValue)?.ToString()?.Trim() ?? "";
+            if (raw.Length == 0) return null;
+            return raw.Equals("experts_cpu", StringComparison.OrdinalIgnoreCase) ? ".ffn_.*_exps.=CPU" : raw;
+        });
         AddOpt("n_parallel", "-np", n => n is JsonValue v && v.TryGetValue<int>(out var i) && i > 0 ? i.ToString() : null);
         AddOpt("cache_ram", "-cram", n => n is JsonValue v && v.TryGetValue<int>(out var i) ? i.ToString() : null);
         AddOpt("ctx_checkpoints", "-ctxcp", n => n is JsonValue v && v.TryGetValue<int>(out var i) && i >= 0 ? i.ToString() : null);
         AddOpt("load_mode", "-lm", n => n is JsonValue v && v.TryGetValue<string>(out var s) && ValidLoadModes.Contains(s) ? s : null);
         AddOpt("tensor_split", "-ts", n => n is JsonArray arr && arr.Count > 0 ? string.Join(",", arr.Select(x => x?.ToString())) : (n is JsonValue v && !string.IsNullOrEmpty(v.ToString()) ? v.ToString() : null));
 
+        var tensorParallel = (autoLoad["tensor_parallel"]?.ToString() ?? "").ToLowerInvariant() is "on" or "true" or "1";
+        if (tensorParallel && !own.Contains("-sm") && !own.Contains("--split-mode"))
+            args.AddRange(["-sm", "row"]);
+
+        var fitMem = (autoLoad["fit_memory"]?.ToString() ?? "").ToLowerInvariant() is "on" or "true" or "1";
+        if (fitMem && !own.Contains("--fit"))
+            args.AddRange(["--fit", "on"]);
+
+        var loraPath = autoLoad["lora_path"]?.ToString()?.Trim() ?? "";
+        if (!string.IsNullOrEmpty(loraPath) && File.Exists(loraPath) && !own.Contains("--lora"))
+            args.AddRange(["--lora", loraPath]);
+
+        var chatTpl = autoLoad["chat_template_override"]?.ToString()?.Trim() ?? "";
+        if (!string.IsNullOrEmpty(chatTpl) && !own.Contains("--chat-template") && !own.Contains("--chat-template-file"))
+        {
+            if ((chatTpl.EndsWith(".jinja", StringComparison.OrdinalIgnoreCase) || chatTpl.Contains('\\') || chatTpl.Contains('/')) && File.Exists(chatTpl))
+                args.AddRange(["--chat-template-file", chatTpl]);
+            else
+                args.AddRange(["--chat-template", chatTpl]);
+        }
+
         if (autoLoad["reasoning_budget"] is JsonValue rb && rb.TryGetValue<int>(out var budget) && budget >= 0)
             args.AddRange(["--reasoning-budget", budget.ToString()]);
+        var rbMsg = autoLoad["reasoning_budget_message"]?.ToString()?.Trim() ?? "";
+        if (!string.IsNullOrEmpty(rbMsg) && !own.Contains("--reasoning-budget-message"))
+            args.AddRange(["--reasoning-budget-message", rbMsg]);
 
         var spec = SpeculativeType(modelFile, autoLoad["speculative_type"]?.GetValue<string>(), sink);
         if (!string.IsNullOrEmpty(spec))
@@ -645,6 +832,20 @@ public static class LlamaManager
 
         args.AddRange(extraArgs);
         return args;
+    }
+
+    public static void ApplyProcessEnvironment(ProcessStartInfo psi, JsonObject autoLoad)
+    {
+        if (autoLoad["gpu_ids"] is JsonArray arr && arr.Count > 0)
+        {
+            var ids = string.Join(",", arr.Select(x => x?.ToString()).Where(s => !string.IsNullOrWhiteSpace(s)));
+            if (!string.IsNullOrEmpty(ids))
+                psi.Environment["CUDA_VISIBLE_DEVICES"] = ids;
+        }
+        else if (autoLoad["gpu_ids"] is JsonValue v && !string.IsNullOrWhiteSpace(v.ToString()))
+        {
+            psi.Environment["CUDA_VISIBLE_DEVICES"] = v.ToString().Trim();
+        }
     }
 
     public static (bool Usable, bool NoThinking) LlamaCompatible(IReadOnlyList<string> running, IReadOnlyList<string> wanted)
@@ -689,21 +890,19 @@ public static class LlamaManager
             return null;
         var name = string.IsNullOrEmpty(client.Title) ? role : client.Title;
         var modelPath = client.AutoLoad["model_path"]?.GetValue<string>() ?? "";
-        var modelFile = GgufFile(client.AutoLoad);
+        var modelFile = ResolveModelFile(client.AutoLoad);
+        var engineKind = ResolveEngineType(client.AutoLoad, modelFile);
+        var backend = BackendFor(engineKind);
         var servers = LlamaServers(live: false);
 
         foreach (var server in servers)
         {
-            var args = LlamaArgs(modelFile, client.AutoLoad, server.Port, sink);
-            var sig = string.Join(' ', args);
-            var (usable, noThinking) = server.Args.Count > 0
-                ? LlamaCompatible(server.Args, args)
-                : (server.Signature == sig, false);
+            var probeReq = new InferenceLaunchRequest(role, name, modelPath, modelFile, client.AutoLoad, server.Port, client.TimeoutSeconds, sink);
+            var usable = backend.CanReuse(server, probeReq, out var noThinking);
 
-            if (usable && LlamaAlive(server.Pid) && await LlamaHealthyAsync(server.Port, ct).ConfigureAwait(false))
+            if (usable && IsServerAlive(server) && await backend.IsHealthyAsync(server.Port, ct).ConfigureAwait(false))
             {
-                if (server.Signature != sig)
-                    sink.Log($"[{name}] keeping the loaded {modelPath}: its load settings also serve this role");
+                sink.Log($"[{name}] keeping the loaded {modelPath}: its load settings also serve this role");
                 client.ThinkingOff = client.ThinkingOff || noThinking;
                 if (touch)
                 {
@@ -721,7 +920,7 @@ public static class LlamaManager
         if (client.LlamaPort <= 0)
         {
             if (string.IsNullOrEmpty(client.Model))
-                throw new WorkflowException($"{(string.IsNullOrEmpty(client.Title) ? role : client.Title)}: no model is set; pick a model for this role (a local GGUF model or a remote API model id)");
+                throw new WorkflowException($"{(string.IsNullOrEmpty(client.Title) ? role : client.Title)}: no model is set; pick a model for this role (a local GGUF/.strata model or a remote API model id)");
             var label = string.IsNullOrEmpty(client.Title) ? role : client.Title;
             sink.Log($"[{label}] {client.Model}");
             sink.Emit("model", new JsonObject { ["role"] = role, ["id"] = client.Model });
@@ -729,14 +928,12 @@ public static class LlamaManager
         }
 
         var name = string.IsNullOrEmpty(client.Title) ? role : client.Title;
-        var exe = Environment.GetEnvironmentVariable("AGENT_ORCHESTRATOR_LLAMA_SERVER") ?? "";
-        if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
-            throw new WorkflowException($"{name}: llama-server.exe was not found ({(string.IsNullOrEmpty(exe) ? "AGENT_ORCHESTRATOR_LLAMA_SERVER is not set" : exe)}). Download llama-server in Options.");
-
         var autoLoad = client.AutoLoad ?? throw new WorkflowException($"{name}: auto_load is missing");
         var modelPath = autoLoad["model_path"]?.GetValue<string>() ?? "";
         var basePort = client.LlamaBase > 0 ? client.LlamaBase : client.LlamaPort;
-        var modelFile = GgufFile(autoLoad);
+        var modelFile = ResolveModelFile(autoLoad);
+        var engineKind = ResolveEngineType(autoLoad, modelFile);
+        var backend = BackendFor(engineKind);
 
         var port = await LlamaServingAsync(client, role, sink, touch: true, ct).ConfigureAwait(false);
         if (port is null)
@@ -777,76 +974,35 @@ public static class LlamaManager
             }
             else
             {
-                servers = servers.Where(s => LlamaAlive(s.Pid)).ToList();
+                servers = servers.Where(IsServerAlive).ToList();
                 if (free is int freeMib)
-                    MakeRoom(name, role, EstimateVramMib(modelFile, LlamaArgs(modelFile, autoLoad, basePort, sink)), freeMib, servers, sink);
+                {
+                    var needMib = engineKind == EngineType.Strata
+                        ? EstimateStrataVramMib(modelFile, autoLoad)
+                        : EstimateVramMib(modelFile, LlamaArgs(modelFile, autoLoad, basePort, sink));
+                    MakeRoom(name, role, needMib, freeMib, servers, sink);
+                }
                 var taken = servers.Select(s => s.Port).ToHashSet();
                 chosenPort = Enumerable.Range(basePort, 1000).First(p => !taken.Contains(p) && PortFree(p));
             }
 
             port = chosenPort;
-            var args = LlamaArgs(modelFile, autoLoad, chosenPort, sink);
-            sink.Log($"[{name}] loading {modelPath} ({Path.GetFileName(modelFile)}) on llama-server ...");
-            var logPath = LlamaPath($"-{chosenPort}.log");
-
-            var psi = new ProcessStartInfo(exe)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                RedirectStandardInput = true,
-            };
-            foreach (var a in args)
-                psi.ArgumentList.Add(a);
-
-            var proc = Process.Start(psi) ?? throw new WorkflowException($"{name}: failed to start llama-server.exe");
-            proc.StandardInput.Close();
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await using var logFs = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
-                    await using var sw = new StreamWriter(logFs, Encoding.UTF8);
-                    var t1 = PumpAsync(proc.StandardOutput, sw);
-                    var t2 = PumpAsync(proc.StandardError, sw);
-                    await Task.WhenAll(t1, t2).ConfigureAwait(false);
-                }
-                catch (IOException) { }
-            });
+            sink.Emit("loading", new JsonObject { ["role"] = role, ["path"] = modelPath, ["port"] = chosenPort });
+            var launchRequest = new InferenceLaunchRequest(role, name, modelPath, modelFile, autoLoad, chosenPort, client.TimeoutSeconds, sink);
+            var handle = await backend.StartAsync(launchRequest, ct).ConfigureAwait(false);
 
             servers.Add(new LlamaServerEntry
             {
-                Pid = proc.Id,
-                Port = chosenPort,
-                Signature = string.Join(' ', args),
-                Args = args,
-                ModelFile = modelFile,
-                Log = logPath,
+                Pid = handle.Pid,
+                Port = handle.Port,
+                Engine = engineKind == EngineType.Strata ? "strata" : "llama_cpp",
+                Signature = handle.Signature,
+                Args = handle.Args,
+                ModelFile = handle.ModelFile,
+                Log = handle.LogPath,
                 LastUsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
             });
             LlamaSave(servers);
-            sink.Emit("loading", new JsonObject { ["role"] = role, ["path"] = modelPath, ["port"] = chosenPort });
-
-            var deadline = DateTime.UtcNow.AddSeconds(client.TimeoutSeconds);
-            while (!await LlamaHealthyAsync(chosenPort, ct).ConfigureAwait(false))
-            {
-                if (proc.HasExited)
-                {
-                    var code = proc.ExitCode;
-                    LlamaStop(chosenPort);
-                    var tail = File.Exists(logPath)
-                        ? string.Join('\n', File.ReadAllLines(logPath, Encoding.UTF8).TakeLast(20))
-                        : "";
-                    throw new WorkflowException($"{name}: llama-server exited (code {code}) while loading {Path.GetFileName(modelFile)}:\n{tail}");
-                }
-                if (DateTime.UtcNow > deadline)
-                {
-                    LlamaStop(chosenPort);
-                    throw new WorkflowException($"{name}: llama-server did not load {Path.GetFileName(modelFile)} within {client.TimeoutSeconds}s; see {logPath}");
-                }
-                await Task.Delay(500, ct).ConfigureAwait(false);
-            }
         }
 
         client.LlamaPort = port.Value;
@@ -866,6 +1022,18 @@ public static class LlamaManager
         return loadedId;
     }
 
+    private static int EstimateStrataVramMib(string modelFile, JsonObject autoLoad)
+    {
+        var (meta, files, mtp) = VramEstimate.Read(modelFile);
+        if (meta is null)
+            return 6800;
+        var opts = ModelOptions.All
+            .Where(o => autoLoad[o.Key] is not null)
+            .ToDictionary(o => o.Key, o => autoLoad[o.Key]!.ToString());
+        var est = VramEstimate.Estimate(meta, files.Model, files.Vision, opts, mtp);
+        return est is not null ? (int)Math.Ceiling(est.Total / (1024.0 * 1024.0)) : 6800;
+    }
+
     public static void UnloadModels(IWorkflowSink? sink = null)
     {
         foreach (var client in LoadedByRun.Values.ToList())
@@ -873,7 +1041,7 @@ public static class LlamaManager
             if (client.LlamaPort > 0 && LlamaStop(client.LlamaPort))
             {
                 var who = string.IsNullOrEmpty(client.Title) ? client.Role : client.Title;
-                sink?.Log($"[{who}] stopped llama-server");
+                sink?.Log($"[{who}] stopped inference server");
             }
         }
         LoadedByRun.Clear();

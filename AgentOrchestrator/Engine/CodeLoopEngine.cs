@@ -1233,7 +1233,16 @@ public static class DelegationService
             IWorkflowSink sink,
             string? workflowRoot = null)
         {
-            _config = config;
+            if (config.ContainsKey("_working_state_path"))
+            {
+                var subConfig = config.DeepClone().AsObject();
+                subConfig.Remove("_working_state_path");
+                _config = subConfig;
+            }
+            else
+            {
+                _config = config;
+            }
             _extraTools = extraTools;
             _extraHandlers = extraHandlers;
             _extraNote = extraNote;
@@ -1417,6 +1426,12 @@ public static class AgentLoop
 
         var messages = new List<EngineMessage> { new() { Role = "system", Content = system } };
         messages.AddRange(initialMessages);
+        if (!string.IsNullOrEmpty(client.WorkingStatePath)
+            && File.Exists(client.WorkingStatePath)
+            && !messages.Any(m => m.Content.Contains(WorkingMemoryStore.BlockStartMark, StringComparison.Ordinal)))
+        {
+            WorkingMemoryStore.RehydrateMessages(messages, client.WorkingStatePath);
+        }
 
         var maxSteps = ConfigAndRoles.StepCap(config, role, capKey, capDefault, client.Remote);
         var name = ConfigAndRoles.DisplayName(config, role);

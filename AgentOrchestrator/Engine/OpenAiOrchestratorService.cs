@@ -568,21 +568,42 @@ public static class OpenAiOrchestratorService
         var contract = AnalyzeContract(parsed.SystemPrompts, parsed.LastUserText);
         var callerOverrides = ExtractCallerSampling(requestBody);
         var mode = ResolveMode(requestedModel);
+        var (mcpTools, mcpHandlers, mcpNote) = Mcp.McpManager.Shared.BuildToolsetForRequest(
+            requestBody,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            sink,
+            ct);
+
+        var sessionId = requestBody["session"]?.ToString();
+        var wsFolder = requestBody["folders"] is JsonArray fArr && fArr.Count > 0 ? fArr[0]?["path"]?.ToString() : null;
+        var wsPath = (!string.IsNullOrWhiteSpace(sessionId) || !string.IsNullOrWhiteSpace(wsFolder))
+            ? WorkingMemoryStore.ResolveStateFilePath(wsFolder, sessionId)
+            : null;
+        var runConfig = config;
+        if (!string.IsNullOrEmpty(wsPath))
+        {
+            runConfig = config.DeepClone().AsObject();
+            runConfig["_working_state_path"] = wsPath;
+        }
 
         if (mode == ModeAuto)
-            return await ExecuteAutoPipelineAsync(config, requestedModel, parsed, contract, callerOverrides, workflowRoot, sink, onBeforeRoleLoad, ct).ConfigureAwait(false);
+            return await ExecuteAutoPipelineAsync(runConfig, requestedModel, parsed, contract, callerOverrides, mcpTools, mcpHandlers, mcpNote, workflowRoot, sink, onBeforeRoleLoad, ct).ConfigureAwait(false);
 
         var targetRole = mode switch
         {
             ModeFast => "implementer",
-            ModeVision => ResolveVisionRole(config),
-            _ => ResolveRoleName(config, requestedModel)
+            ModeVision => ResolveVisionRole(runConfig),
+            _ => ResolveRoleName(runConfig, requestedModel)
                  ?? throw new WorkflowException($"Unknown model or worker \"{requestedModel}\"")
         };
 
-        var messages = BuildRoleMessages(parsed.SystemPrompts, parsed.Messages, extraSystemNote: BuildContractDirective(contract));
+        var directive = BuildContractDirective(contract);
+        if (!string.IsNullOrWhiteSpace(mcpNote))
+            directive = string.IsNullOrEmpty(directive) ? mcpNote : $"{directive}\n\n{mcpNote}";
+
+        var messages = BuildRoleMessages(parsed.SystemPrompts, parsed.Messages, extraSystemNote: directive);
         var (raw, promptTok, compTok) = await CompleteWithRoleAsync(
-            config, targetRole, messages, callerOverrides, includeImages: true, workflowRoot, sink, onBeforeRoleLoad, ct).ConfigureAwait(false);
+            runConfig, targetRole, messages, callerOverrides, includeImages: true, workflowRoot, sink, onBeforeRoleLoad, ct, mcpTools, mcpHandlers).ConfigureAwait(false);
 
         var finalContent = CleanFinalReply(raw, contract);
         return new OpenAiChatResult(requestedModel, finalContent, promptTok, compTok, [targetRole]);
@@ -594,6 +615,9 @@ public static class OpenAiOrchestratorService
         ParsedOpenAiRequest parsed,
         HubContract contract,
         JsonObject callerOverrides,
+        IReadOnlyList<JsonObject> mcpTools,
+        IReadOnlyDictionary<string, ToolHandler> mcpHandlers,
+        string mcpNote,
         string? workflowRoot,
         IWorkflowSink sink,
         Func<string, bool, CancellationToken, Task>? onBeforeRoleLoad,
@@ -673,10 +697,15 @@ public static class OpenAiOrchestratorService
         var contractDirective = BuildContractDirective(contract);
         if (!string.IsNullOrEmpty(contractDirective))
             implNoteBuilder.AppendLine(contractDirective);
+        if (!string.IsNullOrWhiteSpace(mcpNote))
+        {
+            implNoteBuilder.AppendLine();
+            implNoteBuilder.AppendLine(mcpNote);
+        }
 
         var implMessages = BuildRoleMessages(parsed.SystemPrompts, parsed.Messages, implNoteBuilder.ToString().Trim(), stripImages: !implementerVision);
         var (draftRaw, iIn, iOut) = await CompleteWithRoleAsync(
-            config, "implementer", implMessages, callerOverrides, includeImages: implementerVision, workflowRoot, sink, onBeforeRoleLoad, ct).ConfigureAwait(false);
+            config, "implementer", implMessages, callerOverrides, includeImages: implementerVision, workflowRoot, sink, onBeforeRoleLoad, ct, mcpTools, mcpHandlers).ConfigureAwait(false);
         executed.Add("implementer");
         totalPrompt += iIn;
         totalCompletion += iOut;
@@ -838,7 +867,9 @@ public static class OpenAiOrchestratorService
         string? workflowRoot,
         IWorkflowSink sink,
         Func<string, bool, CancellationToken, Task>? onBeforeRoleLoad,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<JsonObject>? mcpTools = null,
+        IReadOnlyDictionary<string, ToolHandler>? mcpHandlers = null)
     {
         var (client, sampling) = ConfigAndRoles.RoleSettings(config, role, sink, workflowRoot);
         foreach (var kv in samplingOverrides)
@@ -858,21 +889,85 @@ public static class OpenAiOrchestratorService
         }
 
         var model = await LlamaManager.EnsureModelAsync(client, role, sink, ct).ConfigureAwait(false);
-        var reply = await client.CompleteAsync(
-            model,
-            messages,
-            sampling,
-            tools: null,
-            eventsEnabled: false,
-            ct: ct).ConfigureAwait(false);
 
-        var content = !string.IsNullOrEmpty(reply.Content)
-            ? reply.Content
-            : ReasoningUtils.ReplyText(reply.Content, reply.ReasoningContent);
+        JsonArray? toolsArr = null;
+        if (mcpTools is { Count: > 0 } && mcpHandlers is { Count: > 0 })
+        {
+            toolsArr = new JsonArray();
+            foreach (var t in mcpTools)
+                toolsArr.Add(t.DeepClone());
+        }
 
         var promptTokens = ContextAndHistory.EstimateTokens(messages);
-        var completionTokens = Math.Max(1, content.Length / 4);
-        return (content, promptTokens, completionTokens);
+        var completionTokens = 0;
+        var working = messages.Select(m => m.Clone()).ToList();
+
+        for (var step = 0; step < 8; step++)
+        {
+            var reply = await client.CompleteAsync(
+                model,
+                working,
+                sampling,
+                tools: toolsArr,
+                eventsEnabled: false,
+                ct: ct).ConfigureAwait(false);
+
+            var content = !string.IsNullOrEmpty(reply.Content)
+                ? reply.Content
+                : ReasoningUtils.ReplyText(reply.Content, reply.ReasoningContent);
+            completionTokens += Math.Max(1, content.Length / 4);
+
+            if (toolsArr is null || reply.ToolCalls is not { Count: > 0 } replyCalls || mcpHandlers is null)
+                return (content, promptTokens, completionTokens);
+
+            working.Add(reply.Clone());
+            var nCtx = await client.ContextSizeAsync(ct).ConfigureAwait(false);
+
+            foreach (var tc in replyCalls)
+            {
+                var callId = string.IsNullOrEmpty(tc.Id) ? $"call_{Guid.NewGuid():N}"[..12] : tc.Id;
+                var fnName = tc.Function.Name;
+                var rawArgs = string.IsNullOrWhiteSpace(tc.Function.Arguments) ? "{}" : tc.Function.Arguments;
+                JsonObject argsObj;
+                try { argsObj = JsonNode.Parse(rawArgs) as JsonObject ?? new JsonObject(); }
+                catch (JsonException) { argsObj = new JsonObject(); }
+
+                string toolOut;
+                IReadOnlyList<string>? toolImgs = null;
+                if (mcpHandlers.TryGetValue(fnName, out var handler))
+                {
+                    try
+                    {
+                        var res = await handler(argsObj, ct).ConfigureAwait(false);
+                        toolOut = CodeTools.CapResult(fnName, res.Text, argsObj, nCtx);
+                        toolImgs = res.Images;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        toolOut = $"[MCP error] {ex.Message}";
+                    }
+                }
+                else
+                {
+                    toolOut = $"[MCP error] Unknown tool '{fnName}'";
+                }
+
+                working.Add(new EngineMessage
+                {
+                    Role = "tool",
+                    ToolCallId = callId,
+                    Content = toolOut,
+                    Images = toolImgs?.ToList(),
+                });
+            }
+        }
+
+        var fallback = await client.CompleteAsync(model, working, sampling, tools: null, eventsEnabled: false, ct: ct).ConfigureAwait(false);
+        var fbText = !string.IsNullOrEmpty(fallback.Content)
+            ? fallback.Content
+            : ReasoningUtils.ReplyText(fallback.Content, fallback.ReasoningContent);
+        completionTokens += Math.Max(1, fbText.Length / 4);
+        return (fbText, promptTokens, completionTokens);
     }
 
     private static JsonObject ExtractCallerSampling(JsonObject requestBody)

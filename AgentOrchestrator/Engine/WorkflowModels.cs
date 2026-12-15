@@ -12,7 +12,8 @@ public sealed class IncompleteReplyException(string message) : WorkflowException
 
 public static class WorkflowConstants
 {
-    public const double CompactAt = 0.9;
+    public const double CompactAt = 0.80;
+    public const double CompactAtLargeWindow = 0.85;
     public const int ReplyFloor = 4096;
     public const int KeepToolRounds = 6;
     public const int StubOver = 600;
@@ -20,6 +21,13 @@ public static class WorkflowConstants
     public const int LoopSpan = 800;
     public const int ImageTokens = 2500;
     public const int DefaultWindow = 32768;
+
+    public static double EffectiveCompactRatio(int nCtx, double? customRatio = null)
+    {
+        if (customRatio is double r && double.IsFinite(r) && r > 0)
+            return Math.Clamp(r, 0.50, 0.95);
+        return nCtx > DefaultWindow ? CompactAtLargeWindow : CompactAt;
+    }
 
     public const string LoopNote = "\n\n(Stopped: the model kept repeating the same text.)";
     public const string ShotNote = "The screenshot the tool took:";
@@ -44,6 +52,7 @@ public static class WorkflowConstants
     };
 
     public const string CheckpointFile = ".ao_checkpoint.json";
+    public const string WorkingStateFile = ".ao_working_state.md";
     public const string HandoffFile = "HANDOFF.md";
     public const string ContractFile = "CONTRACT.md";
 

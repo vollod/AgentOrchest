@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -120,7 +121,7 @@ internal static class LauncherLogic
     // Emoji: Settings > Appearance's emoji in replies (none, less, standard, more), an instruction the engine adds.
     // Computer: the names of the applications the lead may use with the computer tool (empty: Computer use is off).
     public sealed record Extras(bool Search, bool Tools, IReadOnlyList<string> Skills, IReadOnlyList<string>? Images = null, bool Vision = true,
-        string Emoji = "standard", IReadOnlyList<string>? Computer = null, ImageGenRequest? ImageGen = null);
+        string Emoji = "standard", IReadOnlyList<string>? Computer = null, ImageGenRequest? ImageGen = null, IReadOnlyList<string>? McpServers = null);
 
     // Image Gen (a chat image model chosen, AppSettings.ChatImage): the generate_image tool's model (its display name), recipe id ("" = OpenRouter), size,
     // whether it reads a negative prompt, and UnloadChat: it paints on this PC's GPU, so the engine unloads its chat model around the call.
@@ -160,10 +161,17 @@ internal static class LauncherLogic
     // reasoning_budget, or a known reasoning family by name (Qwen3/3.5, QwQ, DeepSeek-R1 and its distills, gpt-oss,
     // Phi-4 reasoning, Magistral, GLM-4.5+ / Z1).
     // ponytail: name list, extend it as reasoning families appear.
-    public static bool IsThinkingModel(string modelPathOrName, JsonObject? autoLoad, string? modelsFolder = null, string? hubCache = null) =>
-        (modelsFolder is null ? null : ThinkingFromTemplate(ReadGgufChatTemplate(ResolveGguf(autoLoad, modelsFolder, hubCache ?? HubCache())))) ??
-        (autoLoad?["reasoning_budget"] is JsonValue budget && double.TryParse(budget.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var b) && b != 0 ||
-        Regex.IsMatch(modelPathOrName, @"qwen3|qwq|deepseek-r1|r1-distill|gpt-oss|phi-4.*reasoning|magistral|glm-(4\.[5-9]|z1)|thinking|reasoning", RegexOptions.IgnoreCase));
+    public static bool IsThinkingModel(string modelPathOrName, JsonObject? autoLoad, string? modelsFolder = null, string? hubCache = null)
+    {
+        if (modelsFolder is not null || Engine.StrataPackageResolver.IsStrataPath(autoLoad?["gguf_file"]?.ToString()) || Engine.StrataPackageResolver.IsStrataPath(modelPathOrName))
+        {
+            if (Engine.StrataPackageResolver.ResolvePackage(autoLoad, modelsFolder, hubCache ?? HubCache(), includeDefaultStrataDir: modelsFolder is not null) is { } strataPkg)
+                return strataPkg.SupportsThinking;
+        }
+        return (modelsFolder is null ? null : ThinkingFromTemplate(ReadGgufChatTemplate(ResolveGguf(autoLoad, modelsFolder, hubCache ?? HubCache())))) ??
+            (autoLoad?["reasoning_budget"] is JsonValue budget && double.TryParse(budget.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var b) && b != 0 ||
+            Regex.IsMatch(modelPathOrName, @"qwen[34]|qwq|deepseek-r1|r1-distill|gpt-oss|phi-4.*reasoning|magistral|glm-(4\.[5-9]|z1)|thinking|reasoning", RegexOptions.IgnoreCase));
+    }
 
     // A thinking model's template has a thinking switch, starts the reply with <think> in its generation prompt, or uses
     // gpt-oss's / Magistral's reasoning markers. "<think>" or reasoning_content elsewhere is not enough: non-thinking
@@ -202,13 +210,21 @@ internal static class LauncherLogic
         template is not null && Regex.Match(template, @"reasoning_effort\s*\|\s*default\(\s*['""]([A-Za-z]+)['""]") is { Success: true } m &&
         EffortValues.Contains(m.Groups[1].Value.ToLowerInvariant()) ? m.Groups[1].Value.ToLowerInvariant() : null;
 
+    // Resolves either a .strata primary bundle or a GGUF file from auto_load settings.
+    public static string? ResolveModelFile(JsonObject? autoLoad, string modelsFolder, string hubCache)
+    {
+        if (Engine.StrataPackageResolver.ResolvePackage(autoLoad, modelsFolder, hubCache) is { } pkg)
+            return pkg.PrimaryPath;
+        return ResolveGguf(autoLoad, modelsFolder, hubCache);
+    }
+
     // The role's GGUF file: auto_load.gguf_file when it exists, else the local scan (the Change picker's) for the repo in
     // auto_load.model_path, preferring auto_load.gguf_variant. Null when none is found.
     public static string? ResolveGguf(JsonObject? autoLoad, string modelsFolder, string hubCache)
     {
         if (autoLoad is null)
             return null;
-        if (autoLoad["gguf_file"]?.ToString() is { Length: > 0 } file && File.Exists(file))
+        if (autoLoad["gguf_file"]?.ToString() is { Length: > 0 } file && !Engine.StrataPackageResolver.IsStrataPath(file) && File.Exists(file))
             return file;
         if (autoLoad["model_path"]?.ToString() is not { Length: > 0 } repo)
             return null;
@@ -256,7 +272,7 @@ internal static class LauncherLogic
 
     // The <arch>.* values VramEstimate uses.
     private static readonly string[] VramKeys = [".block_count", ".embedding_length", ".attention.head_count", ".attention.head_count_kv",
-        ".attention.key_length", ".attention.value_length", ".full_attention_interval", ".expert_count", ".attention.sliding_window",
+        ".attention.key_length", ".attention.value_length", ".full_attention_interval", ".expert_count", ".expert_used_count", ".attention.sliding_window",
         ".attention.sliding_window_pattern", ".attention.key_length_swa", ".attention.value_length_swa", ".loop.start", ".loop.end", ".loop.count",
         ".attention.relative_length"];
 
@@ -311,7 +327,8 @@ internal static class LauncherLogic
             {
                 var name = Str(true)!;
                 var type = r.ReadUInt32();
-                var wanted = name is "general.architecture" or "tokenizer.chat_template" or "general.file_type" or "tokenizer.ggml.model" || name.EndsWith(".context_length", StringComparison.Ordinal) ||
+                var wanted = name is "general.architecture" or "general.type" or "tokenizer.chat_template" or "general.file_type" or "tokenizer.ggml.model"
+                    or "split.no" or "split.count" or "split.tensors.count" || name.EndsWith(".context_length", StringComparison.Ordinal) ||
                     name.StartsWith("general.sampling.", StringComparison.Ordinal) || VramKeys.Any(k => name.EndsWith(k, StringComparison.Ordinal));
                 // Arrays: the vocabulary's size as "<name>.count"; a per-layer integer or bool list (hybrid models'
                 // KV heads, a sliding-window pattern) as "a,b,c", bools as 1 and 0.
@@ -377,6 +394,7 @@ internal static class LauncherLogic
             emoji = extras?.Emoji ?? "standard",
             computer = extras?.Computer ?? [],
             image_gen = ImageGenJson(extras), // absent when off (the only field that can be null)
+            mcp_servers = extras?.McpServers, // absent when null
             title,
             suggest,
             effort,
@@ -452,6 +470,7 @@ internal static class LauncherLogic
             emoji = extras?.Emoji ?? "standard",
             computer = extras?.Computer ?? [],
             image_gen = ImageGenJson(extras), // absent when off (the only field that can be null)
+            mcp_servers = extras?.McpServers, // absent when null
             title,
             effort,
         }, RequestJson);
@@ -719,6 +738,35 @@ internal static class LauncherLogic
     // AMD GPU, where an integrated GPU reports the shared memory it may use).
     public static long? GpuMemoryBytes() => NvidiaMemoryBytes() ?? LlamaDeviceMemoryBytes(LlamaServerPath);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MemoryStatusEx
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx lpBuffer);
+
+    public static long? SystemMemoryBytes()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var mem = new MemoryStatusEx { dwLength = (uint)Marshal.SizeOf<MemoryStatusEx>() };
+            if (GlobalMemoryStatusEx(ref mem) && mem.ullTotalPhys > 0)
+                return mem.ullTotalPhys > long.MaxValue ? long.MaxValue : (long)mem.ullTotalPhys;
+        }
+        var avail = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        return avail > 0 ? avail : null;
+    }
+
     // llama-server --list-devices: "  Vulkan0: Intel(R) Arc(TM) 140V GPU (16GB) (18390 MiB, 17000 MiB free)"; the first device.
     public static long? ParseDeviceMemory(string listing) =>
         Regex.Match(listing, @"\((\d+) MiB, \d+ MiB free\)") is { Success: true } m && long.TryParse(m.Groups[1].Value, out var mib) ? mib << 20 : null;
@@ -884,7 +932,17 @@ internal static class LauncherLogic
         return servers.FirstOrDefault();
     }
 
-    private static bool IsLlamaServer(Process process) => string.Equals(process.ProcessName, "llama-server", StringComparison.OrdinalIgnoreCase);
+    private static bool IsLlamaServer(Process process)
+    {
+        var name = process.ProcessName;
+        if (string.Equals(name, "llama-server", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("strata", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (string.Equals(name, "python", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "python3", StringComparison.OrdinalIgnoreCase))
+            return CommandLine(process)?.Contains("serve.server", StringComparison.OrdinalIgnoreCase) == true;
+        return false;
+    }
 
     // Whether a command line runs a llama-server router on this models.ini (--models-preset <path>, quoted or not).
     public static bool IsShareRouter(string commandLine, string iniPath) =>
@@ -1010,15 +1068,21 @@ internal static class LauncherLogic
 
     public sealed record ModelInfo(string Name, string Weights, string Quant);
 
-    // Display-only parsing of a model id or GGUF path; ggufVariant (from config.json) wins when present.
+    // Display-only parsing of a model id or GGUF/.strata path; ggufVariant (from config.json) wins when present.
     public static ModelInfo DescribeModel(string id, string? ggufVariant = null)
     {
         var tail = id.Contains('\\') ? Path.GetFileNameWithoutExtension(id) : id.Split('/')[^1].Split(':')[0];
+        if (tail.EndsWith(".strata", StringComparison.OrdinalIgnoreCase))
+            tail = tail[..^7];
+        else if (tail.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+            tail = tail[..^5];
         var quant = ggufVariant;
         if (string.IsNullOrWhiteSpace(quant))
         {
             var q = Regex.Match(id, @"(?<![A-Za-z0-9])((?:UD-)?I?Q\d(?:_[A-Z0-9]+)*)(?![A-Za-z0-9])");
             quant = q.Success ? q.Groups[1].Value : "";
+            if (quant.Length == 0 && id.EndsWith(".strata", StringComparison.OrdinalIgnoreCase))
+                quant = "STRATA";
         }
         var name = Regex.Replace(tail, @"[-_ ]GGUF$", "", RegexOptions.IgnoreCase);
         if (quant.Length > 0)
@@ -1454,6 +1518,9 @@ internal static class LauncherLogic
             return true;
         if ((autoLoad["disable_vision"]?.ToString() ?? "").ToLowerInvariant() is "on" or "true" or "1")
             return false;
+        if (Engine.StrataPackageResolver.ResolvePackage(autoLoad, modelsFolder, hubCache) is { } strataPkg)
+            return strataPkg.VisionPath is not null
+                && (autoLoad["strata_enable_vision"]?.ToString() ?? "on").ToLowerInvariant() is not ("off" or "false" or "0");
         return ResolveGguf(autoLoad, modelsFolder, hubCache) is not { } file || VramEstimate.FileSizes(file).Vision > 0;
     }
 
@@ -1485,7 +1552,7 @@ internal static class LauncherLogic
     {
         var name = Path.GetFileName(file);
         bool Has(string part) => name.Contains(part, StringComparison.OrdinalIgnoreCase);
-        if (Has("mmproj"))
+        if (Has("mmproj") || Engine.StrataPackageResolver.IsPleSidecarGguf(file) || Engine.StrataPackageResolver.IsAuxiliaryStrataFile(file))
             return true;
         if (!Has("mtp") && !Has("draft") && !Has("imatrix"))
             return false;

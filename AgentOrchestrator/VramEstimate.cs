@@ -13,6 +13,8 @@ internal static class VramEstimate
         public long Total => Weights + Kv + Compute + Vision;
     }
 
+    public sealed record FullEstimate(Result Gpu, long Whole, long SystemRam);
+
     // Bytes per KV cache element for each cache_type_kv (the quantized types store 32 values per block).
     private static double KvBytes(string type) => type switch
     {
@@ -23,6 +25,15 @@ internal static class VramEstimate
     // ponytail: CUDA context and scratch not tied to the model, a fixed guess; measure per GPU if it matters.
     private const long Overhead = 400L << 20;
 
+    internal static bool HasCpuExpertsOverride(IReadOnlyDictionary<string, string> options)
+    {
+        var ot = options.GetValueOrDefault("moe_override_tensor", "").Trim();
+        if (ot.Length == 0)
+            return false;
+        return ot.Equals("experts_cpu", StringComparison.OrdinalIgnoreCase) ||
+               (ot.Contains("exps", StringComparison.OrdinalIgnoreCase) && ot.Contains("CPU", StringComparison.OrdinalIgnoreCase));
+    }
+
     // meta: the GGUF header values (LauncherLogic.ReadGgufMetadata). files: the model's size (every split part) and its
     // vision projector's (0: none). options: the shown option values (ModelOptions keys, "" = default). Null when the header
     // lacks the layer count.
@@ -31,6 +42,8 @@ internal static class VramEstimate
     public static Result? Estimate(IReadOnlyDictionary<string, string>? meta, long modelBytes, long visionBytes, IReadOnlyDictionary<string, string> options,
         long mtpHeadBytes = 0)
     {
+        if (meta?.ContainsKey("strata.primary") == true)
+            return EstimateStrata(meta, modelBytes, visionBytes, options, mtpHeadBytes);
         if (meta?.GetValueOrDefault("general.architecture") is not { } arch || Num(meta, arch + ".block_count") is not { } layersD || layersD < 1)
             return null;
         var layers = (int)layersD;
@@ -42,11 +55,14 @@ internal static class VramEstimate
         var gpuLayers = options.GetValueOrDefault("gpu_memory_mode") == "auto" ? -1 : Option("gpu_layers", -1); // auto: the engine sends no -ngl (all, or the server's fit)
         var onGpu = gpuLayers < 0 || gpuLayers >= layers ? 1.0 : (double)gpuLayers / layers;
 
-        // Weights: the file's share for the GPU layers, less the experts of the MoE layers kept on the CPU.
+        // Weights: the file's share for the GPU layers, less the experts of the MoE layers kept on the CPU (via n_cpu_moe or -ot).
         // ponytail: experts taken as 85% of an MoE layer; the real split is in the tensor list, not the header.
         var weights = modelBytes * onGpu;
         if (Num(meta, arch + ".expert_count") is > 0)
-            weights -= modelBytes * 0.85 * Math.Min(Option("n_cpu_moe", 0), layers) / layers;
+        {
+            var cpuMoeLayers = HasCpuExpertsOverride(options) ? layers : Math.Min(Option("n_cpu_moe", 0), layers);
+            weights -= modelBytes * 0.85 * Math.Min(cpuMoeLayers, onGpu * layers) / layers;
+        }
         if (mtpHeadBytes > 0 && options.GetValueOrDefault("speculative_type", "") is "" or "auto" or "mtp" or "mtp+ngram" && !ModelOptions.HasMtp(meta))
             weights += mtpHeadBytes; // orchestrator.llama_args: -md <head> -ngld 99
 
@@ -85,16 +101,216 @@ internal static class VramEstimate
         return new Result((long)Math.Max(0, weights), (long)kv, (long)compute, vision);
     }
 
+    // Strata split-tier GPU budget estimation (dense trunk + KV cache + compute + optional Vision/MTP + dynamic expert cache).
+    public static Result EstimateStrata(
+        IReadOnlyDictionary<string, string> meta,
+        long modelBytes,
+        long visionBytes,
+        IReadOnlyDictionary<string, string> options,
+        long mtpHeadBytes = 0,
+        long? gpuBytes = null)
+    {
+        long Option(string key, long fallback) =>
+            long.TryParse(options.GetValueOrDefault(key, ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : fallback;
+
+        var context = Option("max_seq_length", 0);
+        if (context <= 0)
+            context = Math.Min(ModelOptions.ModelContext(meta) ?? 32768, ModelOptions.ContextCap);
+
+        var denseTrunk = modelBytes > 0
+            ? Math.Clamp((long)(modelBytes * 0.12), 1400L << 20, 2200L << 20)
+            : (1800L << 20);
+
+        var kvType = options.GetValueOrDefault("strata_kv_type", "int8").Trim().ToLowerInvariant();
+        var kvBytesPerElem = kvType == "fp16" ? 2.0 : 1.0;
+        var kv = (long)(context * 24576L * kvBytesPerElem);
+
+        var enableMtp = !string.Equals(options.GetValueOrDefault("strata_enable_mtp", "on").Trim(), "off", StringComparison.OrdinalIgnoreCase);
+        var mtp = enableMtp && mtpHeadBytes > 0 ? mtpHeadBytes : 0L;
+
+        var disableVision = string.Equals(options.GetValueOrDefault("disable_vision", "").Trim(), "on", StringComparison.OrdinalIgnoreCase);
+        var enableVision = !string.Equals(options.GetValueOrDefault("strata_enable_vision", "on").Trim(), "off", StringComparison.OrdinalIgnoreCase);
+        var vision = !disableVision && enableVision && visionBytes > 0 ? Math.Min(visionBytes, 950L << 20) : 0L;
+
+        var compute = Overhead + (128L << 20);
+        var reserveMib = Math.Max(0L, Option("strata_vram_reserve_mib", 768));
+        var targetGpu = gpuBytes is > 0 ? gpuBytes.Value : (8L << 30);
+        var budget = Math.Max(0L, targetGpu - (reserveMib << 20));
+        var fixedGpu = denseTrunk + mtp + kv + compute + vision;
+        var expertCap = modelBytes > denseTrunk ? Math.Max(0L, modelBytes - denseTrunk) : 0L;
+        var expertCache = Math.Min(expertCap, Math.Max(0L, budget - fixedGpu));
+
+        return new Result(denseTrunk + mtp + expertCache, kv, compute, vision);
+    }
+
     // Estimate, and the whole model wherever it runs (every layer counted, as if all were on the GPU) for the meter's Total.
     public static (Result Gpu, long Whole)? WithWhole(IReadOnlyDictionary<string, string>? meta, long modelBytes, long visionBytes,
-        IReadOnlyDictionary<string, string> options, long mtpHeadBytes = 0) =>
-        Estimate(meta, modelBytes, visionBytes, options, mtpHeadBytes) is { } gpu
-            ? (gpu, Estimate(meta, modelBytes, visionBytes, options.ToDictionary(p => p.Key, p => p.Key is "gpu_layers" or "n_cpu_moe" ? "" : p.Value), mtpHeadBytes)!.Total)
+        IReadOnlyDictionary<string, string> options, long mtpHeadBytes = 0)
+    {
+        if (meta?.ContainsKey("strata.primary") == true)
+        {
+            var strataGpu = EstimateStrata(meta, modelBytes, visionBytes, options, mtpHeadBytes);
+            var pleBytes = long.TryParse(meta.GetValueOrDefault("strata.ple_bytes", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out var pb) ? pb : 0L;
+            var wholeStrata = modelBytes + pleBytes + visionBytes + mtpHeadBytes;
+            return (strataGpu, Math.Max(wholeStrata, strataGpu.Total));
+        }
+        return Estimate(meta, modelBytes, visionBytes, options, mtpHeadBytes) is { } gpu
+            ? (gpu, Estimate(meta, modelBytes, visionBytes, options.ToDictionary(p => p.Key, p => p.Key is "gpu_layers" or "n_cpu_moe" or "moe_override_tensor" ? "" : p.Value), mtpHeadBytes)!.Total)
             : null;
+    }
 
-    // What Estimate needs from a model's GGUF (null: none): its header, its and its vision projector's sizes, a separate MTP head's.
-    public static (Dictionary<string, string>? Meta, (long Model, long Vision) Files, long MtpHead) Read(string? gguf) =>
-        (LauncherLogic.ReadGgufMetadata(gguf), gguf is null ? (0L, 0L) : FileSizes(gguf), gguf is not null && LauncherLogic.MtpHead(gguf) is { } h ? new FileInfo(h).Length : 0L);
+    // Full GPU + System RAM estimate: includes host-offloaded weights/MoE experts, host KV cache, CPU vision projector,
+    // prompt cache (cache_ram) and llama.cpp / Strata host working memory.
+    public static FullEstimate? EstimateWithRam(IReadOnlyDictionary<string, string>? meta, long modelBytes, long visionBytes,
+        IReadOnlyDictionary<string, string> options, long mtpHeadBytes = 0)
+    {
+        if (WithWhole(meta, modelBytes, visionBytes, options, mtpHeadBytes) is not var (gpu, whole))
+            return null;
+        if (meta?.ContainsKey("strata.primary") == true)
+        {
+            var pleBytes = long.TryParse(meta.GetValueOrDefault("strata.ple_bytes", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out var pb) ? pb : 0L;
+            var pleIo = options.GetValueOrDefault("strata_ple_io", "direct").Trim().ToLowerInvariant();
+            var offloadedExperts = Math.Max(0L, modelBytes - gpu.Weights);
+            var pleRam = pleIo == "ram" ? pleBytes : Math.Min(pleBytes, 2L << 30);
+            var hostScratch = 512L << 20;
+            return new FullEstimate(gpu, whole, offloadedExperts + pleRam + hostScratch);
+        }
+        var offloadedWeights = Math.Max(0L, modelBytes - gpu.Weights);
+        var cpuVision = options.GetValueOrDefault("disable_vision") == "on" || options.GetValueOrDefault("mmproj_offload") == "on" ? 0L : visionBytes;
+        var fullKv = Estimate(meta, modelBytes, visionBytes, options.ToDictionary(p => p.Key, p => p.Key is "gpu_layers" or "n_cpu_moe" or "moe_override_tensor" ? "" : p.Value), mtpHeadBytes)?.Kv ?? gpu.Kv;
+        var hostKv = Math.Max(0L, fullKv - gpu.Kv);
+        var cacheRamMib = long.TryParse(options.GetValueOrDefault("cache_ram", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out var cr) ? cr : 8192;
+        var cacheRamBytes = cacheRamMib > 0 ? Math.Min(cacheRamMib << 20, Math.Max(512L << 20, modelBytes / 4)) : 0L;
+        var hostCompute = offloadedWeights > 0 || hostKv > 0 ? (512L << 20) : (256L << 20);
+        return new FullEstimate(gpu, whole, offloadedWeights + cpuVision + hostKv + cacheRamBytes + hostCompute);
+    }
+
+    // Computes balanced Solo heavy/MoE load options so weights + KV + compute fit inside ~82% of detected VRAM
+    // while spilling MoE experts or upper layers safely to System RAM.
+    public static Dictionary<string, string> RecommendSoloHeavyFit(IReadOnlyDictionary<string, string>? meta, long modelBytes, long visionBytes,
+        long mtpHeadBytes, long? gpuBytes, long? systemRamBytes)
+    {
+        if (meta?.ContainsKey("strata.primary") == true)
+        {
+            var tightGpu = gpuBytes is > 0 && gpuBytes.Value <= (10L << 30);
+            return new Dictionary<string, string>
+            {
+                ["engine_type"] = "strata",
+                ["strata_ple_io"] = "direct",
+                ["strata_vram_reserve_mib"] = tightGpu ? "768" : "512",
+                ["strata_kv_type"] = tightGpu ? "int8" : "fp16",
+                ["strata_enable_mtp"] = mtpHeadBytes > 0 ? "on" : "off",
+                ["strata_enable_vision"] = visionBytes > 0 ? "on" : "off",
+                ["max_seq_length"] = (tightGpu ? 32768L : 65536L).ToString(CultureInfo.InvariantCulture),
+            };
+        }
+        var rec = new Dictionary<string, string>
+        {
+            ["cache_type_kv"] = "q8_0",
+            ["mmproj_offload"] = "off",
+            ["cpu_fallback"] = "on",
+            ["ctx_checkpoints"] = "0",
+            ["n_batch"] = "1024",
+            ["n_ubatch"] = "256",
+            ["fit_memory"] = "on",
+        };
+        if (meta?.GetValueOrDefault("general.architecture") is not { } arch || Num(meta, arch + ".block_count") is not { } layersD || layersD < 1)
+            return rec;
+
+        var layers = (int)layersD;
+        var isMoe = Num(meta, arch + ".expert_count") is > 0;
+        var modelCtx = ModelOptions.ModelContext(meta) ?? 32768;
+        var vramBudget = gpuBytes is > 0 ? (long)(gpuBytes.Value * 0.82) : (6800L << 20); // ~6.6 GB safe ceiling for 8 GB cards
+        var targetCtx = gpuBytes is > 0 && gpuBytes.Value <= (10L << 30) ? Math.Min(modelCtx, 16384L) : Math.Min(modelCtx, 32768L);
+        rec["max_seq_length"] = targetCtx.ToString(CultureInfo.InvariantCulture);
+
+        // If System RAM is modest (e.g. <= 16 GB), cap prompt cache to keep host memory safe.
+        if (systemRamBytes is > 0 && systemRamBytes.Value <= (20L << 30))
+            rec["cache_ram"] = "2048";
+
+        var probe = new Dictionary<string, string>(rec);
+        var fullEstimate = Estimate(meta, modelBytes, visionBytes, probe, mtpHeadBytes);
+        if (fullEstimate is null || fullEstimate.Total <= vramBudget)
+        {
+            rec["gpu_memory_mode"] = "manual";
+            rec["gpu_layers"] = "-1";
+            rec["n_cpu_moe"] = "0";
+            rec["moe_override_tensor"] = "";
+            return rec;
+        }
+
+        // First try keeping dense layers/KV on GPU while pushing MoE experts to CPU via n_cpu_moe / -ot.
+        if (isMoe)
+        {
+            for (var cpuMoe = 1; cpuMoe <= layers; cpuMoe++)
+            {
+                probe["gpu_memory_mode"] = "manual";
+                probe["gpu_layers"] = layers.ToString(CultureInfo.InvariantCulture);
+                probe["n_cpu_moe"] = cpuMoe.ToString(CultureInfo.InvariantCulture);
+                probe["moe_override_tensor"] = "";
+                if (Estimate(meta, modelBytes, visionBytes, probe, mtpHeadBytes)!.Total <= vramBudget)
+                {
+                    rec["gpu_memory_mode"] = "manual";
+                    rec["gpu_layers"] = "-1";
+                    rec["n_cpu_moe"] = cpuMoe.ToString(CultureInfo.InvariantCulture);
+                    rec["moe_override_tensor"] = cpuMoe == layers ? "experts_cpu" : "";
+                    return rec;
+                }
+            }
+            rec["n_cpu_moe"] = layers.ToString(CultureInfo.InvariantCulture);
+            rec["moe_override_tensor"] = "experts_cpu";
+            probe["n_cpu_moe"] = layers.ToString(CultureInfo.InvariantCulture);
+            probe["moe_override_tensor"] = "experts_cpu";
+        }
+        else
+        {
+            rec["n_cpu_moe"] = "0";
+            rec["moe_override_tensor"] = "";
+        }
+
+        // Scale down gpu_layers until total GPU consumption fits inside vramBudget.
+        var bestNgl = 0;
+        for (var ngl = layers; ngl >= 0; ngl--)
+        {
+            probe["gpu_memory_mode"] = "manual";
+            probe["gpu_layers"] = ngl.ToString(CultureInfo.InvariantCulture);
+            if (Estimate(meta, modelBytes, visionBytes, probe, mtpHeadBytes)!.Total <= vramBudget)
+            {
+                bestNgl = ngl;
+                break;
+            }
+        }
+        if (bestNgl == 0 && targetCtx > 8192)
+        {
+            targetCtx = 8192;
+            rec["max_seq_length"] = "8192";
+            probe["max_seq_length"] = "8192";
+            for (var ngl = layers; ngl >= 0; ngl--)
+            {
+                probe["gpu_layers"] = ngl.ToString(CultureInfo.InvariantCulture);
+                if (Estimate(meta, modelBytes, visionBytes, probe, mtpHeadBytes)!.Total <= vramBudget)
+                {
+                    bestNgl = ngl;
+                    break;
+                }
+            }
+        }
+        rec["gpu_memory_mode"] = "manual";
+        rec["gpu_layers"] = bestNgl.ToString(CultureInfo.InvariantCulture);
+        return rec;
+    }
+
+    // What Estimate needs from a model's GGUF or .strata bundle (null: none): header/metadata, sizes, and optional MTP sidecar.
+    public static (Dictionary<string, string>? Meta, (long Model, long Vision) Files, long MtpHead) Read(string? modelPath)
+    {
+        if (Engine.StrataPackageResolver.IsStrataPath(modelPath) && Engine.StrataPackageResolver.ResolveFromPrimaryFile(modelPath!) is { } pkg)
+        {
+            var meta = Engine.StrataPackageResolver.ToMetaDictionary(pkg);
+            meta["strata.ple_bytes"] = pkg.PleBytes.ToString(CultureInfo.InvariantCulture);
+            return (meta, (pkg.PrimaryBytes, pkg.VisionBytes), pkg.MtpBytes);
+        }
+        return (LauncherLogic.ReadGgufMetadata(modelPath), modelPath is null ? (0L, 0L) : FileSizes(modelPath), modelPath is not null && LauncherLogic.MtpHead(modelPath) is { } h ? new FileInfo(h).Length : 0L);
+    }
 
     private static double? Num(IReadOnlyDictionary<string, string> meta, string key) =>
         double.TryParse(meta.GetValueOrDefault(key, ""), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : null;
@@ -204,11 +420,34 @@ internal static class VramEstimate
                 throw new InvalidOperationException("VramEstimate looped, relative-position layers: " + string.Join(" ", read ?? new()));
         }
         finally { File.Delete(gguf); }
-        // MoE: experts of CPU layers leave the GPU.
+        // MoE: experts of CPU layers leave the GPU, and -ot experts_cpu offloads all experts to System RAM.
         meta["llama.expert_count"] = "128";
         if (Estimate(meta, 10L << 30, 0, new Dictionary<string, string> { ["n_cpu_moe"] = "16" })!.Weights != (long)((10L << 30) * (1 - 0.85 / 2)))
             throw new InvalidOperationException("VramEstimate moe");
+        var otEst = EstimateWithRam(meta, 40L << 30, 1L << 30, new Dictionary<string, string> { ["max_seq_length"] = "8192", ["moe_override_tensor"] = "experts_cpu", ["cache_ram"] = "2048" })!;
+        if (otEst.Gpu.Weights != (long)((40L << 30) * 0.15) || otEst.SystemRam <= (34L << 30))
+            throw new InvalidOperationException("VramEstimate EstimateWithRam");
+        var rec = RecommendSoloHeavyFit(meta, 40L << 30, 1L << 30, 0, 8L << 30, 64L << 30);
+        var fitGpu = Estimate(meta, 40L << 30, 1L << 30, rec)!;
+        if (rec.GetValueOrDefault("fit_memory") != "on" || rec.GetValueOrDefault("cpu_fallback") != "on" || fitGpu.Total > (long)((8L << 30) * 0.85))
+            throw new InvalidOperationException("VramEstimate RecommendSoloHeavyFit");
         if (Estimate(new Dictionary<string, string> { ["general.architecture"] = "x" }, 1, 0, o) is not null || Gb(3L << 29) != "1.5 GB")
             throw new InvalidOperationException("VramEstimate missing");
+
+        // Strata split-tier estimate: dense trunk + int8 KV + Vision + MTP + dynamic expert cache stays inside 8 GB - reserve.
+        var strataMeta = new Dictionary<string, string>
+        {
+            ["general.architecture"] = "qwen4exp",
+            ["qwen4exp.context_length"] = "262144",
+            ["strata.primary"] = "Qwen4-35B-A3B-Compact.strata",
+            ["strata.ple_bytes"] = (11L << 30).ToString(CultureInfo.InvariantCulture),
+        };
+        var strataFull = EstimateWithRam(strataMeta, 15L << 30, 872L << 20, new Dictionary<string, string>
+        {
+            ["strata_ple_io"] = "direct", ["strata_vram_reserve_mib"] = "768", ["strata_kv_type"] = "int8",
+            ["strata_enable_mtp"] = "on", ["strata_enable_vision"] = "on", ["max_seq_length"] = "32768",
+        }, 366L << 20)!;
+        if (strataFull.Gpu.Total > ((8L << 30) - (768L << 20)) || strataFull.Whole < (26L << 30) || strataFull.Gpu.Vision == 0)
+            throw new InvalidOperationException("VramEstimate Strata");
     }
 }

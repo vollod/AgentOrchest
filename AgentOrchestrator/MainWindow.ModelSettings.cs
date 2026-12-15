@@ -664,7 +664,8 @@ public partial class MainWindow
             remoteActions.Children.Add(SourceButton(Loc.T("model.edit_remote_btn"), "EditRemoteApi", () => OpenRemoteApi(card.Role, remoteNow)));
             remoteActions.Children.Add(switchLocal);
         }
-        var localPanel = new StackPanel { Margin = new Thickness(0, 6, 0, 0), Children = { Muted(Loc.T("model.runs_locally")) } };
+        var localRunText = Muted(Loc.T("model.runs_locally"));
+        var localPanel = new StackPanel { Margin = new Thickness(0, 6, 0, 0), Children = { localRunText } };
         var localActions = new WrapPanel { Children = { SourceButton(Loc.T("model.use_remote_btn"), "UseRemoteApi", () => OpenRemoteApi(card.Role)) } };
         var source = new StackPanel { Children = { Label(Loc.T("model.source_label")), remotePanel, localPanel } };
 
@@ -736,7 +737,7 @@ public partial class MainWindow
         {
             var mine = ++derivation;
             var (folder, hub, copy) = (_settings.ModelsFolder ?? "", LauncherLogic.HubCache(), load?.DeepClone().AsObject());
-            var (read, sizes, head) = await Task.Run(() => VramEstimate.Read(LauncherLogic.ResolveGguf(copy, folder, hub)));
+            var (read, sizes, head) = await Task.Run(() => VramEstimate.Read(LauncherLogic.ResolveModelFile(copy, folder, hub)));
             if (mine != derivation)
                 return;
             (meta, mtpHeadBytes) = (read, head);
@@ -746,6 +747,7 @@ public partial class MainWindow
                 if (atOpen)
                     clean[keys.IndexOf(key)] = StateOf(editors[key]);
             ContextHint(meta);
+            SyncMode();
             Vram();
         }
 
@@ -760,8 +762,8 @@ public partial class MainWindow
                 PrimaryVram(); // redraws when the primary PC answers
                 return;
             }
-            var local = remoteMode() ? null : VramEstimate.WithWhole(meta, files.Model, files.Vision, editors.ToDictionary(p => p.Key, p => Value(p.Value).Trim()), mtpHeadBytes);
-            DrawVram(local?.Gpu, local?.Whole ?? 0, _gpuMemory is { IsCompletedSuccessfully: true, Result: > 0 } t ? t.Result : null, Loc.T("model.vram.title_local"), Loc.T("model.vram.where_local"));
+            var local = remoteMode() ? null : VramEstimate.EstimateWithRam(meta, files.Model, files.Vision, editors.ToDictionary(p => p.Key, p => Value(p.Value).Trim()), mtpHeadBytes);
+            DrawVram(local?.Gpu, local?.Whole ?? 0, _gpuMemory is { IsCompletedSuccessfully: true, Result: > 0 } t ? t.Result : null, Loc.T("model.vram.title_local"), Loc.T("model.vram.where_local"), local?.SystemRam, allowAutoFit: !remoteMode() && meta is not null);
         }
         var primaryAsk = 0; // the latest primary PC estimate request: an older reply is dropped
         async void PrimaryVram()
@@ -777,7 +779,7 @@ public partial class MainWindow
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
                 var got = await ImageShare.FetchEstimateAsync(http, ModelShare.ImagesUrl(_settings.ShareHost), ApiKeys.Get(ModelShare.KeyEnv) ?? "", remoteNow!.Model.Trim(), options, CancellationToken.None);
                 if (mine == primaryAsk && remoteMode())
-                    DrawVram(new(got.Weights, got.Kv, got.Compute, got.Vision), got.Whole, got.Gpu is > 0 ? got.Gpu : null, Loc.T("model.vram.title_primary"), Loc.T("model.vram.where_primary"));
+                    DrawVram(new(got.Weights, got.Kv, got.Compute, got.Vision), got.Whole, got.Gpu is > 0 ? got.Gpu : null, Loc.T("model.vram.title_primary"), Loc.T("model.vram.where_primary"), null, allowAutoFit: false);
                 return;
             }
             catch (Exception x) when (x is InvalidOperationException or HttpRequestException or TaskCanceledException or JsonException or UriFormatException)
@@ -797,21 +799,51 @@ public partial class MainWindow
             vramBlock.Visibility = Visibility.Visible;
         }
         // where: the GPU the over-memory note names.
-        void DrawVram(VramEstimate.Result? estimate, long whole, long? gpu, string title, string where)
+        void DrawVram(VramEstimate.Result? estimate, long whole, long? gpu, string title, string where, long? systemRam, bool allowAutoFit)
         {
             vramBlock.Children.Clear();
             vramBlock.Visibility = estimate is null ? Visibility.Collapsed : Visibility.Visible;
             if (estimate is null)
                 return;
             // The header: the GPU estimate in large type (in the ring's colors against the GPU's memory), under it the GPU's memory
-            // and the whole model's size.
+            // and the whole model's size, plus a one-click Solo Auto-Fit action for heavy/MoE models.
             var used = Big(VramEstimate.Gb(estimate.Total));
             if (gpu is { } g)
                 used.Foreground = (Brush)new BrushConverter().ConvertFromString(RingColor((double)estimate.Total / g))!;
             var facts = Muted((gpu is { } g2 ? Loc.T("model.vram.of_gpu", VramEstimate.Gb(g2)) : "") + Loc.T("model.vram.whole_model", VramEstimate.Gb(Math.Max(whole, estimate.Total))));
             facts.HorizontalAlignment = HorizontalAlignment.Right;
             vramBlock.Children.Add(Line());
-            vramBlock.Children.Add(Headline(title, used));
+            var headRow = Headline(title, used);
+            if (allowAutoFit)
+            {
+                var fitBtn = new Button
+                {
+                    Content = Loc.T("model.vram.autofit_btn"),
+                    ToolTip = Loc.T("model.vram.autofit_tip"),
+                    Style = (Style)FindResource("GhostButton"),
+                    Padding = new Thickness(10, 3, 10, 3),
+                    FontSize = 11,
+                    Margin = new Thickness(0, 0, 12, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                fitBtn.Click += (_, _) =>
+                {
+                    var sysRam = _systemRam is { IsCompletedSuccessfully: true, Result: > 0 } sr ? sr.Result : (long?)null;
+                    var rec = VramEstimate.RecommendSoloHeavyFit(meta, files.Model, files.Vision, mtpHeadBytes, gpu, sysRam);
+                    foreach (var (k, v) in rec)
+                    {
+                        if (editors.TryGetValue(k, out var ed))
+                            SetValue(ed, v);
+                    }
+                    Vram();
+                    var after = VramEstimate.EstimateWithRam(meta, files.Model, files.Vision, editors.ToDictionary(p => p.Key, p => Value(p.Value).Trim()), mtpHeadBytes);
+                    if (after is not null)
+                        Toast(Loc.T("model.vram.autofit_applied", VramEstimate.Gb(after.Gpu.Total), VramEstimate.Gb(after.SystemRam)));
+                };
+                DockPanel.SetDock(fitBtn, Dock.Right);
+                headRow.Children.Insert(Math.Max(0, headRow.Children.Count - 1), fitBtn);
+            }
+            vramBlock.Children.Add(headRow);
             vramBlock.Children.Add(facts);
             var parts = new (string Name, long Bytes, string Color)[]
             {
@@ -842,6 +874,13 @@ public partial class MainWindow
                     },
                 });
             vramBlock.Children.Add(legend);
+            if (systemRam is > (600L << 20))
+            {
+                var sysTotal = _systemRam is { IsCompletedSuccessfully: true, Result: long totalRam and > 0 } ? $" / {VramEstimate.Gb(totalRam)}" : "";
+                var ramLine = Muted(Loc.T("model.vram.system_ram", VramEstimate.Gb(systemRam.Value) + sysTotal));
+                ramLine.Margin = new Thickness(0, 4, 0, 0);
+                vramBlock.Children.Add(ramLine);
+            }
             var over = gpu is { } g3 ? estimate.Total - g3 : 0;
             var note = Muted(over > 0
                 ? Loc.T("model.vram.over_note", VramEstimate.Gb(over), where)
@@ -870,6 +909,8 @@ public partial class MainWindow
         // Top: the picker, quantization, source, memory, context length with its slider, then the Advanced switch.
         var top = Section("Model", Loc.T("model.section.model_help"), title: Loc.T("model.section.model"));
         var modelFields = Fields("Model");
+        var strataBundleLine = new TextBlock { FontSize = 10.5, Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap, Tag = "StrataBundleText", Visibility = Visibility.Collapsed };
+        strataBundleLine.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
         // The quantization comes with the model (a pick sets it), so it is shown, not edited: "Quantization - Q4_K_M".
         if (editors["gguf_variant"] is TextBox variantBox)
         {
@@ -884,6 +925,7 @@ public partial class MainWindow
             ShowQuant();
             rows["gguf_variant"].Children.Clear();
             rows["gguf_variant"].Children.Add(quantLine);
+            rows["gguf_variant"].Children.Add(strataBundleLine);
             rows["gguf_variant"].Children.Add(fieldErrors["gguf_variant"]);
         }
         modelFields.Children.Remove(rows["max_seq_length"]);
@@ -1173,15 +1215,63 @@ public partial class MainWindow
             }
         }
 
+        bool IsStrataSelected()
+        {
+            if (remoteMode())
+                return false;
+            var mode = editors.TryGetValue("engine_type", out var eng) ? Value(eng).Trim().ToLowerInvariant() : "";
+            if (mode == "strata")
+                return true;
+            if (mode == "llama_cpp")
+                return false;
+            if (meta?.ContainsKey("strata.primary") == true)
+                return true;
+            var pickedFile = modelBox.SelectedItem is ComboBoxItem { Tag: ModelChoice mc } ? mc.File : startLoad?["gguf_file"]?.ToString();
+            return Engine.StrataPackageResolver.IsStrataPath(pickedFile);
+        }
+
         void SyncMode()
         {
             var remote = remoteMode();
+            var strata = IsStrataSelected();
             foreach (var part in new FrameworkElement[] { remotePanel, remoteNote, remoteActions })
                 part.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
             foreach (var part in new FrameworkElement[] { localPanel, localActions })
                 part.Visibility = remote ? Visibility.Collapsed : Visibility.Visible;
             foreach (var hidden in ModelOptions.All.Where(o => o.Target == "auto_load").Select(o => rows[o.Key]).Concat(loadOnly))
                 hidden.Visibility = remote && (primaryLoad is null || hidden == rows["gguf_variant"]) ? Visibility.Collapsed : Visibility.Visible;
+            if (remote)
+            {
+                foreach (var key in ModelOptions.StrataOnly.Where(rows.ContainsKey))
+                    rows[key].Visibility = Visibility.Collapsed;
+                strataBundleLine.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                foreach (var key in ModelOptions.StrataOnly.Where(rows.ContainsKey))
+                    rows[key].Visibility = strata ? Visibility.Visible : Visibility.Collapsed;
+                foreach (var key in ModelOptions.LlamaCppOnly.Where(rows.ContainsKey))
+                    rows[key].Visibility = strata ? Visibility.Collapsed : Visibility.Visible;
+                if (blocks.TryGetValue("Server", out var serverBlock))
+                    serverBlock.Visibility = strata ? Visibility.Collapsed : Visibility.Visible;
+                localRunText.Text = Loc.T(strata ? "model.runs_locally_strata" : "model.runs_locally");
+                if (strata)
+                {
+                    var pkg = Engine.StrataPackageResolver.ResolvePackage(
+                        LoadOf(modelBox.SelectedItem is ComboBoxItem { Tag: ModelChoice mc } ? mc : null),
+                        _settings.ModelsFolder ?? "",
+                        LauncherLogic.HubCache());
+                    var hasPle = meta?.ContainsKey("strata.ple") == true || pkg?.PleGgufPath is not null;
+                    var hasMtp = meta?.ContainsKey("strata.mtp") == true || pkg?.MtpPath is not null;
+                    var hasVision = meta?.ContainsKey("strata.vision") == true || pkg?.VisionPath is not null;
+                    strataBundleLine.Text = Loc.T("model.strata.bundle_status", hasPle ? "✓" : "—", hasMtp ? "✓" : "—", hasVision ? "✓" : "—");
+                    strataBundleLine.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    strataBundleLine.Visibility = Visibility.Collapsed;
+                }
+            }
             foreach (var key in ModelOptions.ApiOnly.Where(rows.ContainsKey))
                 rows[key].Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
             modelBox.IsEnabled = !remote || usePrimary;
@@ -1191,6 +1281,8 @@ public partial class MainWindow
                     if (blocks.TryGetValue(name, out var block))
                         block.Visibility = Visibility.Collapsed;
         }
+        if (editors.TryGetValue("engine_type", out var engineEditor) && engineEditor is ComboBox engineCombo)
+            engineCombo.SelectionChanged += (_, _) => SyncMode();
         advanced.Click += (_, _) =>
         {
             _settings.ModelAdvanced = advanced.IsChecked == true;
@@ -1595,6 +1687,8 @@ public partial class MainWindow
                 ((ComboBox)editor).SelectionChanged += (_, _) => Vram();
         _gpuMemory ??= Task.Run(LauncherLogic.GpuMemoryBytes);
         _gpuMemory.ContinueWith(_ => Vram(), TaskScheduler.FromCurrentSynchronizationContext());
+        _systemRam ??= Task.Run(LauncherLogic.SystemMemoryBytes);
+        _systemRam.ContinueWith(_ => Vram(), TaskScheduler.FromCurrentSynchronizationContext());
         Derive(startLoad, atOpen: true);
         // The primary PC's values count as the clean state, as Derive's at open do.
         void Absorb(IEnumerable<string> keys)
@@ -1753,6 +1847,7 @@ public partial class MainWindow
     }
 
     private static Task<long?>? _gpuMemory; // the first GPU's total memory (nvidia-smi), read once
+    private static Task<long?>? _systemRam; // installed physical RAM, read once
 
     // The settings body's groups in display order (one column, or two read left to right); Help: an option group's note (null:
     // built by ModelSettingsBody itself). An option whose key SettingsGroupKeys does not name goes in Other.
@@ -1771,13 +1866,13 @@ public partial class MainWindow
     private static readonly string[][] GridCells = [["Memory"], ["Speed"], ["Sampling"], ["Output"], ["Server", "Request"], ["Other"]];
     private static readonly Dictionary<string, string[]> SettingsGroupKeys = new()
     {
-        ["Model"] = ["gguf_variant", "max_seq_length"],
+        ["Model"] = ["gguf_variant", "engine_type", "max_seq_length"],
         ["Sampling"] = ["temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "seed", "enable_thinking", "reasoning_effort"],
-        ["Memory"] = ["cache_type_kv", "gpu_memory_mode", "gpu_layers", "n_cpu_moe", "disable_vision", "mmproj_offload", "ctx_checkpoints", "cache_ram", "cpu_fallback"],
-        ["Speed"] = ["speculative_type", "spec_draft_n_max", "spec_draft_cache_type", "n_parallel", "n_batch", "n_ubatch", "tensor_parallel", "tensor_split", "gpu_ids"],
+        ["Memory"] = ["cache_type_kv", "gpu_memory_mode", "fit_memory", "gpu_layers", "n_cpu_moe", "moe_override_tensor", "disable_vision", "mmproj_offload", "ctx_checkpoints", "cache_ram", "cpu_fallback", "strata_ple_io", "strata_vram_reserve_mib", "strata_kv_type", "strata_enable_vision"],
+        ["Speed"] = ["speculative_type", "spec_draft_n_max", "spec_draft_cache_type", "n_parallel", "n_batch", "n_ubatch", "tensor_parallel", "tensor_split", "gpu_ids", "strata_enable_mtp"],
         ["Output"] = ["max_tokens", "stop", "reasoning_budget", "reasoning_budget_message", "chat_template_override"],
-        ["Server"] = ["load_mode", "llama_extra_args"],
-        ["Request"] = ["timeout_seconds"],
+        ["Server"] = ["load_mode", "lora_path", "llama_extra_args"],
+        ["Request"] = ["timeout_seconds", "compact_at"],
     };
     private static string SettingsGroupOf(string key) => SettingsGroupKeys.FirstOrDefault(g => g.Value.Contains(key)).Key ?? "Other";
 

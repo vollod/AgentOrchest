@@ -27,6 +27,8 @@ public sealed class RoleEndpointConfig
     public string Title { get; set; } = "";
     public string? PonytailLevel { get; set; }
     public string? WorkflowRoot { get; set; }
+    public double? CompactAt { get; set; }
+    public string? WorkingStatePath { get; set; }
 }
 
 public sealed class CompletionResult
@@ -71,10 +73,21 @@ public sealed class ApiClient
     public int LlamaPort { get; set; }
     public int LlamaBase { get; set; }
 
+    private int _lastPromptTokens;
+    private int _lastCompletionTokens;
+    private int _lastSentTextChars;
+    private int _lastSentImageCount;
+    private double _calibratedCharsPerToken = 3.2;
+    private string? _lastFlushSignature;
+
     public bool ThinkingOff { get; set; }
     public bool CutOff { get; private set; }
     public int? CutLimit { get; private set; }
     public int? Slimmed { get; private set; }
+    public double? CompactAt { get; set; }
+    public string? WorkingStatePath { get; set; }
+    public double CalibratedCharsPerToken => _calibratedCharsPerToken;
+    public int LastPromptTokens => _lastPromptTokens;
 
     public ApiClient(RoleEndpointConfig settings, IWorkflowSink? sink = null, HttpClient? httpClient = null)
     {
@@ -110,6 +123,8 @@ public sealed class ApiClient
         Title = settings.Title;
         LlamaPort = settings.LlamaPort;
         LlamaBase = settings.LlamaBase;
+        CompactAt = settings.CompactAt;
+        WorkingStatePath = settings.WorkingStatePath;
     }
 
     private string Who => string.IsNullOrEmpty(Title) && string.IsNullOrEmpty(Role)
@@ -352,6 +367,47 @@ public sealed class ApiClient
         return field is JsonValue v && v.TryGetValue<bool>(out var b) && !b;
     }
 
+    private void RecordTokenUsage(CompletionResult result, IReadOnlyList<EngineMessage> sentMessages, JsonArray? tools)
+    {
+        var prompt = TryInt(result.Usage?["prompt_tokens"]) ?? 0;
+        if (prompt <= 0)
+            return;
+
+        var completion = TryInt(result.Usage?["completion_tokens"]) ?? 0;
+        var (textChars, imgCount) = ContextAndHistory.MeasureTextCharsAndImages(sentMessages, tools);
+
+        _lastPromptTokens = prompt;
+        _lastCompletionTokens = completion;
+        _lastSentTextChars = textChars;
+        _lastSentImageCount = imgCount;
+
+        var textTokens = Math.Max(1, prompt - imgCount * WorkflowConstants.ImageTokens);
+        if (textChars >= 200)
+        {
+            var observed = Math.Clamp((double)textChars / textTokens, 1.8, 4.2);
+            _calibratedCharsPerToken = _calibratedCharsPerToken * 0.4 + observed * 0.6;
+        }
+    }
+
+    public int EstimateEffectiveTokens(IReadOnlyList<EngineMessage> messages, JsonArray? tools = null)
+    {
+        var (textChars, imgCount) = ContextAndHistory.MeasureTextCharsAndImages(messages, tools);
+        var calibrated = ContextAndHistory.EstimateTokens(messages, tools, _calibratedCharsPerToken);
+        if (_lastPromptTokens > 0 && textChars >= _lastSentTextChars && imgCount >= _lastSentImageCount)
+        {
+            var deltaChars = textChars - _lastSentTextChars;
+            var deltaImgs = imgCount - _lastSentImageCount;
+            var deltaTokens = (int)(deltaChars / _calibratedCharsPerToken) + deltaImgs * WorkflowConstants.ImageTokens;
+            return _lastPromptTokens + _lastCompletionTokens + deltaTokens;
+        }
+        return calibrated;
+    }
+
+    private string BuildFlushSignature(IReadOnlyList<EngineMessage> messages) =>
+        messages.Count == 0
+            ? ""
+            : $"{messages.Count}:{messages[0].Content?.Length ?? 0}:{messages[^1].Content?.Length ?? 0}";
+
     public async Task<EngineMessage> CompleteAsync(
         string model,
         List<EngineMessage> messages,
@@ -360,17 +416,33 @@ public sealed class ApiClient
         bool eventsEnabled = true,
         string turnImageText = "",
         IReadOnlyList<string>? turnImageUrls = null,
+        bool allowAutoCompact = true,
         CancellationToken ct = default)
     {
         var urls = turnImageUrls ?? [];
         var nCtx = await ContextSizeAsync(ct).ConfigureAwait(false);
         var maxTokens = TryInt(sampling["max_tokens"]);
 
-        if (nCtx is int ctx && ctx > 0)
+        if (allowAutoCompact && nCtx is int ctx && ctx > 0)
         {
             var slimmedPre = ContextAndHistory.SlimToolResults(messages, ctx);
-            if (ContextAndHistory.EstimateTokens(slimmedPre, tools) > ContextAndHistory.CompactLimit(ctx, maxTokens))
-                await CompactAsync(model, messages, sampling, tools, force: false, ct).ConfigureAwait(false);
+            var limit = ContextAndHistory.CompactLimit(ctx, maxTokens, CompactAt);
+            if (EstimateEffectiveTokens(slimmedPre, tools) > limit)
+            {
+                if (!string.IsNullOrEmpty(WorkingStatePath) && messages.Count >= 2)
+                {
+                    var sig = BuildFlushSignature(messages);
+                    if (_lastFlushSignature != sig)
+                    {
+                        _lastFlushSignature = sig;
+                        await WorkingMemoryStore.FlushAsync(this, model, slimmedPre, sampling, WorkingStatePath, null, _sink, ct).ConfigureAwait(false);
+                    }
+                }
+                var hasWs = !string.IsNullOrEmpty(WorkingStatePath) && File.Exists(WorkingStatePath);
+                var compacted = await CompactAsync(model, messages, sampling, tools, force: false, hasWorkingState: hasWs, ct: ct).ConfigureAwait(false);
+                if (compacted && hasWs)
+                    WorkingMemoryStore.RehydrateMessages(messages, WorkingStatePath);
+            }
         }
 
         var compactedOnError = false;
@@ -425,14 +497,29 @@ public sealed class ApiClient
                     continue;
                 }
 
-                if (lower.Contains("api 400 ", StringComparison.Ordinal) && lower.Contains("context", StringComparison.Ordinal) && ContextLengthErrorRegex.IsMatch(lower))
+                if (allowAutoCompact && lower.Contains("api 400 ", StringComparison.Ordinal) && lower.Contains("context", StringComparison.Ordinal) && ContextLengthErrorRegex.IsMatch(lower))
                 {
-                    if (!compactedOnError && await CompactAsync(model, messages, sampling, tools, force: true, ct).ConfigureAwait(false))
+                    if (!compactedOnError)
                     {
-                        compactedOnError = true;
-                        var reSlimmed = ContextAndHistory.SlimToolResults(messages, nCtx ?? WorkflowConstants.DefaultWindow);
-                        body["messages"] = BuildApiMessages(reSlimmed);
-                        continue;
+                        if (!string.IsNullOrEmpty(WorkingStatePath) && messages.Count >= 2)
+                        {
+                            var sig = BuildFlushSignature(messages);
+                            if (_lastFlushSignature != sig)
+                            {
+                                _lastFlushSignature = sig;
+                                await WorkingMemoryStore.FlushAsync(this, model, sent, sampling, WorkingStatePath, null, _sink, ct).ConfigureAwait(false);
+                            }
+                        }
+                        var hasWs = !string.IsNullOrEmpty(WorkingStatePath) && File.Exists(WorkingStatePath);
+                        if (await CompactAsync(model, messages, sampling, tools, force: true, hasWorkingState: hasWs, ct: ct).ConfigureAwait(false))
+                        {
+                            if (hasWs)
+                                WorkingMemoryStore.RehydrateMessages(messages, WorkingStatePath);
+                            compactedOnError = true;
+                            sent = ContextAndHistory.SlimToolResults(messages, nCtx ?? WorkflowConstants.DefaultWindow);
+                            body["messages"] = BuildApiMessages(sent);
+                            continue;
+                        }
                     }
                     throw new WorkflowException(
                         $"{(string.IsNullOrEmpty(Title) ? Role : Title)}: the conversation exceeded the model's context length. " +
@@ -440,6 +527,9 @@ public sealed class ApiClient
                 }
                 throw;
             }
+
+            if (allowAutoCompact)
+                RecordTokenUsage(result, sent, tools);
 
             var message = result.Message;
             if (result.FinishReason == "length" && !ReasoningUtils.HasOutput(message.Content, message.ReasoningContent, message.ToolCalls is { Count: > 0 }))
@@ -792,6 +882,7 @@ public sealed class ApiClient
         JsonObject sampling,
         JsonArray? tools,
         bool force = false,
+        bool hasWorkingState = false,
         CancellationToken ct = default)
     {
         var first = messages.FindIndex(m => m.Role == "user");
@@ -807,24 +898,25 @@ public sealed class ApiClient
         if (starts.Count == 0)
             return false;
 
-        var before = ContextAndHistory.EstimateTokens(messages, tools);
+        var before = ContextAndHistory.EstimateTokens(messages, tools, _calibratedCharsPerToken);
         var nCtx = await ContextSizeAsync(ct).ConfigureAwait(false);
         var maxTok = TryInt(sampling["max_tokens"]) ?? 0;
         var room = nCtx is int ctx && ctx > 0 ? Math.Max(ctx - maxTok, ctx / 2) : before;
 
-        var firstContent = messages[first].Content;
+        var firstContent = WorkingMemoryStore.StripRehydratedBlock(messages[first].Content);
         var markIdx = firstContent.IndexOf(WorkflowConstants.CompactMark, StringComparison.Ordinal);
         var task = markIdx >= 0 ? firstContent[..markIdx] : firstContent;
         var earlier = markIdx >= 0 ? firstContent[(markIdx + WorkflowConstants.CompactMark.Length)..] : "";
 
         var allowance = Math.Min(ContextAndHistory.SummaryTokens(room), room / 10);
         var headerMsgs = messages.Take(first).Append(new EngineMessage { Content = task }).ToList();
-        var budget = room / 2 - ContextAndHistory.EstimateTokens(headerMsgs, tools) - allowance;
+        var keepShare = hasWorkingState ? 0.35 : 0.50;
+        var budget = (int)(room * keepShare) - ContextAndHistory.EstimateTokens(headerMsgs, tools, _calibratedCharsPerToken) - allowance;
 
         var cut = starts[^1];
         foreach (var idx in starts)
         {
-            if (ContextAndHistory.EstimateTokens(messages.Skip(idx).ToList()) <= budget)
+            if (ContextAndHistory.EstimateTokens(messages.Skip(idx).ToList(), null, _calibratedCharsPerToken) <= budget)
             {
                 cut = idx;
                 break;
@@ -832,7 +924,7 @@ public sealed class ApiClient
         }
 
         var middle = messages.GetRange(first + 1, cut - (first + 1));
-        if (middle.Count == 0 || (!force && ContextAndHistory.EstimateTokens(middle) - allowance < 0.2 * room))
+        if (middle.Count == 0 || (!force && ContextAndHistory.EstimateTokens(middle, null, _calibratedCharsPerToken) - allowance < 0.15 * room))
             return false;
 
         var head = $"TASK\n{ContextAndHistory.Clip(task)}\n\n" +
@@ -854,7 +946,7 @@ public sealed class ApiClient
             quiet["max_tokens"] = ContextAndHistory.SummaryTokens(room);
             quiet["enable_thinking"] = false;
 
-            var reply = await CompleteAsync(model, prompt, quiet, tools: null, eventsEnabled: false, ct: ct).ConfigureAwait(false);
+            var reply = await CompleteAsync(model, prompt, quiet, tools: null, eventsEnabled: false, allowAutoCompact: false, ct: ct).ConfigureAwait(false);
             summary = ReasoningUtils.AnswerText(reply.Content, reply.ReasoningContent);
         }
         catch (Exception ex) when (ex is WorkflowException or IOException or JsonException)
@@ -873,7 +965,7 @@ public sealed class ApiClient
         messages.Clear();
         messages.AddRange(rebuilt);
 
-        var after = ContextAndHistory.EstimateTokens(messages, tools);
+        var after = ContextAndHistory.EstimateTokens(messages, tools, _calibratedCharsPerToken);
         _sink.Log($"[{(string.IsNullOrEmpty(Title) ? Role : Title)}] context compacted: {before} → {after} tokens");
         _sink.Emit("compacted", new JsonObject
         {

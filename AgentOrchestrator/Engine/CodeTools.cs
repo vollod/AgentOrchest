@@ -58,7 +58,7 @@ public static class CodeTools
     public static readonly HashSet<string> ToolProtectedFiles = new(StringComparer.OrdinalIgnoreCase)
     {
         "config.json", "state.md", "handoff.md", "task.md", "result.md",
-        "review.md", "issues.md", "contract.md", ".ao_checkpoint.json"
+        "review.md", "issues.md", "contract.md", ".ao_checkpoint.json", ".ao_working_state.md"
     };
 
     public static readonly string[] OrchestratorMarkers =
@@ -106,10 +106,14 @@ public static class CodeTools
 
     // ---- Output window truncation (cap_result)
 
+    public const double DefaultToolShare = 0.14;
+
     public static string CapResult(string tool, string result, JsonObject? arguments, int? nCtx)
     {
-        if (!ToolShare.TryGetValue(tool, out var share))
+        if (tool == "save_working_state")
             return result;
+        if (!ToolShare.TryGetValue(tool, out var share))
+            share = DefaultToolShare;
         var limit = (int)(share * (nCtx ?? WorkflowConstants.DefaultWindow) * 3.5);
         if (result.Length <= limit)
             return result;

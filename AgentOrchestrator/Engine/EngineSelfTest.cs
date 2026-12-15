@@ -127,6 +127,15 @@ public static class EngineSelfTest
 
         // 14. OpenAiOrchestratorService: models list, multimodal parsing, Hub contracts, auto/fast/vision, and VRAM unload
         TestOpenAiOrchestrator();
+
+        // 15. Heavy/MoE LlamaManager validation + Native MCP client config, schema, and loopback HTTP transport
+        TestHeavyModelsAndMcp();
+
+        // 16. Adaptive token calibration, 80% auto-compaction, universal tool capping, and disk working-state flush/rehydration
+        TestWorkingMemoryAndAdaptiveCompaction();
+
+        // 17. Composite .strata discovery, capability probing, CLI arg/config generation, and engine routing
+        TestStrataSupport();
     }
 
     private static void TestLoopbackSse()
@@ -1120,6 +1129,628 @@ public static class EngineSelfTest
             cts.Cancel();
             try { listener.Stop(); listener.Close(); } catch { }
             try { serverTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
+        }
+    }
+
+    private static void TestHeavyModelsAndMcp()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+        static void WriteGguf(string path, string arch, string? genType = null, int? splitCount = null)
+        {
+            using var bw = new BinaryWriter(File.Create(path), Encoding.UTF8);
+            void Str(string s) { var b = Encoding.UTF8.GetBytes(s); bw.Write((ulong)b.Length); bw.Write(b); }
+            var kvCount = 1 + (genType is not null ? 1 : 0) + (splitCount is not null ? 1 : 0);
+            bw.Write(0x46554747u); // GGUF
+            bw.Write(3u);
+            bw.Write(0UL);
+            bw.Write((ulong)kvCount);
+            Str("general.architecture"); bw.Write(8u); Str(arch);
+            if (genType is not null) { Str("general.type"); bw.Write(8u); Str(genType); }
+            if (splitCount is not null) { Str("split.count"); bw.Write(4u); bw.Write((uint)splitCount.Value); }
+        }
+
+        var tmpRoot = Path.Combine(Path.GetTempPath(), $"ao-heavy-mcp-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpRoot);
+        try
+        {
+            // 1. Split-shard validation & auxiliary GGUF guard
+            var p1 = Path.Combine(tmpRoot, "qwen3-30b-00001-of-00002.gguf");
+            var p2 = Path.Combine(tmpRoot, "qwen3-30b-00002-of-00002.gguf");
+            var lora = Path.Combine(tmpRoot, "adapter.gguf");
+            WriteGguf(p1, "qwen3moe", "model", 2);
+            WriteGguf(lora, "llama", "adapter");
+
+            var missingSplitCaught = false;
+            try { LlamaManager.ValidateModelFile(p1); }
+            catch (WorkflowException) { missingSplitCaught = true; }
+            Check(missingSplitCaught, "ValidateModelFile accepted incomplete split GGUF.");
+
+            WriteGguf(p2, "qwen3moe", "model", 2);
+            var normalized = LlamaManager.ValidateModelFile(p2);
+            Check(string.Equals(normalized, Path.GetFullPath(p1), StringComparison.OrdinalIgnoreCase),
+                $"ValidateModelFile did not normalize split shard 2 to shard 1: {normalized}");
+
+            var auxCaught = false;
+            try { LlamaManager.ValidateModelFile(lora); }
+            catch (WorkflowException) { auxCaught = true; }
+            Check(auxCaught, "ValidateModelFile accepted non-model auxiliary GGUF.");
+
+            // 2. Heavy/MoE LlamaArgs + ApplyProcessEnvironment
+            var autoLoad = new JsonObject
+            {
+                ["model_path"] = "qwen/qwen3-moe",
+                ["gpu_layers"] = 99,
+                ["n_cpu_moe"] = 24,
+                ["moe_override_tensor"] = "experts_cpu",
+                ["fit_memory"] = "on",
+                ["tensor_parallel"] = true,
+                ["lora_path"] = lora,
+                ["chat_template_override"] = "{{ bos_token }}",
+                ["reasoning_budget"] = 1024,
+                ["reasoning_budget_message"] = "Answer now.",
+                ["gpu_ids"] = new JsonArray(0, 1),
+            };
+            var args = LlamaManager.LlamaArgs(p1, autoLoad, 18080, NullWorkflowSink.Instance);
+            Check(args.Contains("-ot") && args.Contains(".ffn_.*_exps.=CPU"), "LlamaArgs missing -ot MoE CPU offload.");
+            Check(args.Contains("--fit") && args.Contains("on"), "LlamaArgs missing --fit on.");
+            Check(args.Contains("-sm") && args.Contains("row"), "LlamaArgs missing -sm row.");
+            Check(args.Contains("--lora") && args.Contains(lora), "LlamaArgs missing --lora.");
+            Check(args.Contains("--chat-template"), "LlamaArgs missing --chat-template.");
+            Check(args.Contains("--reasoning-budget-message"), "LlamaArgs missing --reasoning-budget-message.");
+
+            var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe");
+            LlamaManager.ApplyProcessEnvironment(psi, autoLoad);
+            Check(psi.Environment["CUDA_VISIBLE_DEVICES"] == "0,1", "ApplyProcessEnvironment did not set CUDA_VISIBLE_DEVICES.");
+
+            // 3. MCP Schema preservation & name sanitization
+            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var n1 = Mcp.McpSchemaHelper.SanitizeExposedName("fetch.srv", "get-url", usedNames);
+            var n2 = Mcp.McpSchemaHelper.SanitizeExposedName("fetch.srv", "get-url", usedNames);
+            Check(n1 == "mcp_fetch_srv_get-url" && n2 == "mcp_fetch_srv_get-url_2", $"SanitizeExposedName mismatch: {n1}, {n2}");
+
+            var longName = Mcp.McpSchemaHelper.SanitizeExposedName(new string('a', 40), new string('b', 40), usedNames);
+            Check(longName.Length <= 64, "SanitizeExposedName exceeded 64 chars.");
+
+            var openAiTool = Mcp.McpSchemaHelper.ToOpenAiTool(new Mcp.McpToolInfo(
+                "local",
+                "search",
+                n1,
+                "Search things",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["tags"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } }
+                    }
+                }));
+            var parameters = openAiTool["function"]!["parameters"]!.AsObject();
+            Check(parameters["additionalProperties"] is null && parameters["properties"]?["tags"]?["type"]?.ToString() == "array",
+                "ToOpenAiTool altered or stripped schema.");
+
+            // 4. mcp.json validation & LM Studio import + Windows .cmd quoting
+            var cmdArgs = Mcp.StdioMcpTransport.BuildCmdArguments(@"C:\Tools\npx.cmd", ["-y", "@mcp/server", "hello world"]);
+            Check(cmdArgs.Contains("/d /s /c") && cmdArgs.Contains("\"hello world\""), $"BuildCmdArguments mismatch: {cmdArgs}");
+
+            var targetMcp = Path.Combine(tmpRoot, "mcp.json");
+            var lmsMcp = Path.Combine(tmpRoot, "lms_mcp.json");
+            File.WriteAllText(lmsMcp, """
+                {
+                  "mcpServers": {
+                    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:\\work"] },
+                    "broken": { "args": ["missing-command"] }
+                  }
+                }
+                """, Encoding.UTF8);
+            var imported = Mcp.McpConfigStore.ImportFromLmStudio(out var added, out var updated, out var skipped, lmsMcp, targetMcp);
+            Check(added == 1 && updated == 0 && skipped == 1 && imported.McpServers.ContainsKey("filesystem"),
+                $"ImportFromLmStudio mismatch: added={added}, updated={updated}, skipped={skipped}");
+
+            // 5. Live loopback Streamable HTTP MCP server (initialize, paginated tools/list, tools/call text & image)
+            static int FreePort()
+            {
+                var l = new TcpListener(IPAddress.Loopback, 0);
+                l.Start();
+                var p = ((IPEndPoint)l.LocalEndpoint).Port;
+                l.Stop();
+                return p;
+            }
+            var port = FreePort();
+            using var listener = new HttpListener();
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            listener.Start();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var serverTask = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested && listener.IsListening)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+                    catch { break; }
+
+                    using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                    var raw = await sr.ReadToEndAsync(cts.Token).ConfigureAwait(false);
+                    var req = JsonNode.Parse(raw)?.AsObject();
+                    var method = req?["method"]?.ToString() ?? "";
+                    var idNode = req?["id"]?.DeepClone();
+
+                    if (method == "notifications/initialized")
+                    {
+                        ctx.Response.StatusCode = 202;
+                        ctx.Response.Close();
+                        continue;
+                    }
+
+                    JsonObject result = method switch
+                    {
+                        "initialize" => new JsonObject
+                        {
+                            ["protocolVersion"] = "2024-11-05",
+                            ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
+                            ["serverInfo"] = new JsonObject { ["name"] = "loopback-mcp", ["version"] = "1.0" },
+                        },
+                        "tools/list" => req?["params"]?["cursor"]?.ToString() == "p2"
+                            ? new JsonObject
+                            {
+                                ["tools"] = new JsonArray(new JsonObject
+                                {
+                                    ["name"] = "make_img",
+                                    ["description"] = "Returns png image",
+                                    ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() },
+                                }),
+                            }
+                            : new JsonObject
+                            {
+                                ["nextCursor"] = "p2",
+                                ["tools"] = new JsonArray(new JsonObject
+                                {
+                                    ["name"] = "echo_item",
+                                    ["description"] = "Echoes text",
+                                    ["inputSchema"] = new JsonObject
+                                    {
+                                        ["type"] = "object",
+                                        ["properties"] = new JsonObject { ["msg"] = new JsonObject { ["type"] = "string" } },
+                                    },
+                                }),
+                            },
+                        "tools/call" => req?["params"]?["name"]?.ToString() == "make_img"
+                            ? new JsonObject
+                            {
+                                ["content"] = new JsonArray(new JsonObject
+                                {
+                                    ["type"] = "image",
+                                    ["mimeType"] = "image/png",
+                                    ["data"] = "AAAA",
+                                }),
+                            }
+                            : new JsonObject
+                            {
+                                ["content"] = new JsonArray(new JsonObject
+                                {
+                                    ["type"] = "text",
+                                    ["text"] = "echo:" + (req?["params"]?["arguments"]?["msg"]?.ToString() ?? ""),
+                                }),
+                            },
+                        _ => new JsonObject(),
+                    };
+
+                    var payload = new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = idNode,
+                        ["result"] = result,
+                    };
+                    var bytes = Encoding.UTF8.GetBytes(payload.ToJsonString());
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.Headers["Mcp-Session-Id"] = "sess-1";
+                    await ctx.Response.OutputStream.WriteAsync(bytes, cts.Token).ConfigureAwait(false);
+                    ctx.Response.Close();
+                }
+            }, cts.Token);
+
+            var liveConfigPath = Path.Combine(tmpRoot, "live_mcp.json");
+            File.WriteAllText(liveConfigPath, $$"""
+                {
+                  "mcpServers": {
+                    "live": { "url": "http://127.0.0.1:{{port}}/mcp" },
+                    "off_srv": { "url": "http://127.0.0.1:1/off", "disabled": true }
+                  }
+                }
+                """, Encoding.UTF8);
+
+            var mgr = new Mcp.McpManager(liveConfigPath);
+            try
+            {
+                mgr.InitializeAsync(cts.Token).GetAwaiter().GetResult();
+                var snaps = mgr.GetSnapshots();
+                var liveSnap = snaps.FirstOrDefault(s => s.Id == "live");
+                var offSnap = snaps.FirstOrDefault(s => s.Id == "off_srv");
+                Check(liveSnap is { State: Mcp.McpServerState.Connected, ToolCount: 2, ServerTitle: "loopback-mcp" },
+                    $"Live MCP connect failed: {liveSnap?.State} ({liveSnap?.Error}) tools={liveSnap?.ToolCount}");
+                Check(offSnap is { State: Mcp.McpServerState.Disabled }, "Disabled MCP server was not marked Disabled.");
+
+                var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "read_file" };
+                var (tools, handlers, note) = mgr.BuildToolsetForRequest(new JsonObject(), reserved, NullWorkflowSink.Instance, cts.Token);
+                Check(tools.Count == 2 && handlers.ContainsKey("mcp_live_echo_item") && handlers.ContainsKey("mcp_live_make_img"),
+                    $"BuildToolsetForRequest tools mismatch: count={tools.Count}");
+                Check(note.Contains("mcp_live_echo_item", StringComparison.Ordinal), "BuildToolsetForRequest note missing tool names.");
+
+                var filtered = mgr.BuildToolsetForRequest(new JsonObject { ["mcp_servers"] = new JsonArray("off_srv") }, reserved, NullWorkflowSink.Instance, cts.Token);
+                Check(filtered.Tools.Count == 0, "BuildToolsetForRequest injected disabled/unselected server.");
+
+                var echoRes = handlers["mcp_live_echo_item"](new JsonObject { ["msg"] = "hi" }, cts.Token).GetAwaiter().GetResult();
+                Check(echoRes.Text == "echo:hi" && echoRes.Images.Count == 0, $"MCP echo call mismatch: {echoRes.Text}");
+
+                var imgRes = handlers["mcp_live_make_img"](new JsonObject(), cts.Token).GetAwaiter().GetResult();
+                Check(imgRes.Images.Count == 1 && imgRes.Images[0] == "data:image/png;base64,AAAA", "MCP image call mismatch.");
+            }
+            finally
+            {
+                mgr.DisconnectAll();
+                cts.Cancel();
+                try { listener.Stop(); listener.Close(); } catch { }
+                try { serverTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private static void TestWorkingMemoryAndAdaptiveCompaction()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        // 1. Thresholds: 80% for <=32K, 85% above 32K, and custom compact_at override
+        Check(ContextAndHistory.CompactLimit(16384, 2048) == (int)(0.80 * 16384), "Default CompactLimit <=32K should be 80%.");
+        Check(ContextAndHistory.CompactLimit(65536, 4096) == (int)(0.85 * 65536), "Default CompactLimit >32K should be 85%.");
+        Check(ContextAndHistory.CompactLimit(16384, 2048, 0.72) == (int)(0.72 * 16384), "Custom compact_at ratio failed.");
+
+        // 2. Universal tool output cap (including MCP tools) and protected .ao_working_state.md
+        Check(CodeTools.ToolProtectedFiles.Contains(WorkflowConstants.WorkingStateFile),
+            "Working state file must be protected from direct file-tool overwrites.");
+        var hugeMcp = string.Join("\n", Enumerable.Repeat("mcp line payload 0123456789", 400));
+        var cappedMcp = CodeTools.CapResult("mcp_fetch_page", hugeMcp, null, 4096);
+        Check(cappedMcp.Length < hugeMcp.Length && cappedMcp.Contains("cut at", StringComparison.Ordinal),
+            "CapResult did not cap oversized MCP tool output.");
+
+        // 3. State path resolution for workspace vs temp scratch
+        var tmpRoot = Path.Combine(Path.GetTempPath(), $"ao-ws-test-{Guid.NewGuid():N}");
+        var dataRoot = Path.Combine(tmpRoot, "data");
+        var scratchDir = Path.Combine(Path.GetTempPath(), "AgentOrchestrator-chat-abc123");
+        var wsWorkspace = Path.Combine(tmpRoot, "real_project");
+        Directory.CreateDirectory(wsWorkspace);
+        try
+        {
+            var resolvedWorkspace = WorkingMemoryStore.ResolveStateFilePath(wsWorkspace, "sess-1", dataRoot);
+            Check(string.Equals(resolvedWorkspace, Path.Combine(wsWorkspace, ".ao_working_state.md"), StringComparison.OrdinalIgnoreCase),
+                $"Workspace working state path mismatch: {resolvedWorkspace}");
+
+            var resolvedScratch = WorkingMemoryStore.ResolveStateFilePath(scratchDir, "sess/1", dataRoot);
+            Check(resolvedScratch is not null && resolvedScratch.StartsWith(Path.Combine(dataRoot, "working_state"), StringComparison.OrdinalIgnoreCase),
+                $"Scratch working state path mismatch: {resolvedScratch}");
+
+            // 4. Live loopback test: token calibration + pre-compact save_working_state flush + compact + rehydrate + pinned merge
+            static int FreePort()
+            {
+                var l = new TcpListener(IPAddress.Loopback, 0);
+                l.Start();
+                var p = ((IPEndPoint)l.LocalEndpoint).Port;
+                l.Stop();
+                return p;
+            }
+
+            var port = FreePort();
+            using var listener = new HttpListener();
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            listener.Start();
+
+            var sawFlushToolCall = false;
+            var sawSummaryCall = false;
+            var resumedRequestText = "";
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+            var serverTask = Task.Run(async () =>
+            {
+                var chatSeq = 0;
+                while (!cts.IsCancellationRequested && listener.IsListening)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+                    catch { break; }
+
+                    if (ctx.Request.Url?.AbsolutePath == "/models")
+                    {
+                        var modelsBytes = Encoding.UTF8.GetBytes("{\"data\":[{\"id\":\"heavy-moe\",\"context_length\":4096}]}");
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(modelsBytes, cts.Token).ConfigureAwait(false);
+                        ctx.Response.Close();
+                        continue;
+                    }
+
+                    using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                    var body = await sr.ReadToEndAsync(cts.Token).ConfigureAwait(false);
+                    var req = JsonNode.Parse(body)!.AsObject();
+                    var tools = req["tools"] as JsonArray;
+                    var hasFlushTool = tools is { Count: 1 } && tools[0]?["function"]?["name"]?.ToString() == "save_working_state";
+                    var sysContent = req["messages"]?[0]?["content"]?.ToString() ?? "";
+
+                    if (hasFlushTool)
+                    {
+                        sawFlushToolCall = true;
+                        var flushResp = new JsonObject
+                        {
+                            ["choices"] = new JsonArray(new JsonObject
+                            {
+                                ["finish_reason"] = "tool_calls",
+                                ["message"] = new JsonObject
+                                {
+                                    ["role"] = "assistant",
+                                    ["content"] = "",
+                                    ["tool_calls"] = new JsonArray(new JsonObject
+                                    {
+                                        ["id"] = "ws_1",
+                                        ["type"] = "function",
+                                        ["function"] = new JsonObject
+                                        {
+                                            ["name"] = "save_working_state",
+                                            ["arguments"] = new JsonObject
+                                            {
+                                                ["pinned_goal_and_constraints"] = "Keep strict UTF-8 and API v2 compatibility",
+                                                ["current_subtask"] = "Refactor parser",
+                                                ["files_and_symbols"] = "Parser.cs::ParseHeader",
+                                                ["edits_made"] = "Added header offset guard",
+                                                ["checks_and_results"] = "Unit test 1 passed",
+                                                ["next_step"] = "Update TestParser.cs"
+                                            }.ToJsonString()
+                                        }
+                                    })
+                                }
+                            }),
+                            ["usage"] = new JsonObject { ["prompt_tokens"] = 400, ["completion_tokens"] = 60 }
+                        };
+                        var b = Encoding.UTF8.GetBytes(flushResp.ToJsonString());
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(b, cts.Token).ConfigureAwait(false);
+                        ctx.Response.Close();
+                        continue;
+                    }
+
+                    if (sysContent.Contains("You compact an AI agent's working history", StringComparison.Ordinal))
+                    {
+                        sawSummaryCall = true;
+                        var sumResp = new JsonObject
+                        {
+                            ["choices"] = new JsonArray(new JsonObject
+                            {
+                                ["finish_reason"] = "stop",
+                                ["message"] = new JsonObject
+                                {
+                                    ["role"] = "assistant",
+                                    ["content"] = "Summary of early turns"
+                                }
+                            }),
+                            ["usage"] = new JsonObject { ["prompt_tokens"] = 250, ["completion_tokens"] = 25 }
+                        };
+                        var b = Encoding.UTF8.GetBytes(sumResp.ToJsonString());
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(b, cts.Token).ConfigureAwait(false);
+                        ctx.Response.Close();
+                        continue;
+                    }
+
+                    chatSeq++;
+                    if (chatSeq == 2)
+                        resumedRequestText = req["messages"]?.ToJsonString() ?? "";
+
+                    var promptTok = chatSeq == 1 ? 2600 : 1200;
+                    var chatResp = new JsonObject
+                    {
+                        ["choices"] = new JsonArray(new JsonObject
+                        {
+                            ["finish_reason"] = "stop",
+                            ["message"] = new JsonObject
+                            {
+                                ["role"] = "assistant",
+                                ["content"] = $"Turn {chatSeq} ok"
+                            }
+                        }),
+                        ["usage"] = new JsonObject { ["prompt_tokens"] = promptTok, ["completion_tokens"] = 120 }
+                    };
+                    var cb = Encoding.UTF8.GetBytes(chatResp.ToJsonString());
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.OutputStream.WriteAsync(cb, cts.Token).ConfigureAwait(false);
+                    ctx.Response.Close();
+                }
+            }, cts.Token);
+
+            var events = new List<string>();
+            var sink = new CallbackWorkflowSink((name, _) => events.Add(name));
+            var client = new ApiClient(new RoleEndpointConfig
+            {
+                BaseUrl = $"http://127.0.0.1:{port}",
+                ApiKey = "test-key",
+                Model = "heavy-moe",
+                Role = "planner",
+                Title = "Planner",
+                WorkingStatePath = resolvedWorkspace,
+            }, sink);
+
+            var sampling = new JsonObject { ["max_tokens"] = 512 };
+            var history = new List<EngineMessage>
+            {
+                new() { Role = "user", Content = "Задача: Keep strict UTF-8 and API v2 compatibility. " + new string('я', 1600) }
+            };
+
+            try
+            {
+                // Turn 1: server reports prompt_tokens=2600 (~800 bytes/tok calibration drops toward ~1.8 chars/tok)
+                var r1 = client.CompleteAsync("heavy-moe", history, sampling, eventsEnabled: false, ct: cts.Token).GetAwaiter().GetResult();
+                Check(r1.Content == "Turn 1 ok", "Initial turn failed.");
+                Check(client.LastPromptTokens == 2600 && client.CalibratedCharsPerToken < 2.8,
+                    $"Token calibration did not adapt to dense text: cpt={client.CalibratedCharsPerToken}");
+
+                // Add more turns so calibrated EstimateEffectiveTokens crosses 80% of 4096 (3276)
+                history.Add(r1);
+                for (var i = 0; i < 4; i++)
+                {
+                    history.Add(new EngineMessage { Role = "user", Content = $"Шаг {i}: " + new string('б', 500) });
+                    history.Add(new EngineMessage { Role = "assistant", Content = $"Ответ {i}: " + new string('в', 500) });
+                }
+                history.Add(new EngineMessage { Role = "user", Content = "Продолжай работу" });
+
+                var r2 = client.CompleteAsync("heavy-moe", history, sampling, eventsEnabled: false, ct: cts.Token).GetAwaiter().GetResult();
+                Check(r2.Content == "Turn 2 ok", "Post-compaction turn failed.");
+                Check(sawFlushToolCall, "Pre-compact memory flush did not invoke save_working_state.");
+                Check(sawSummaryCall, "Compaction summary step did not run.");
+                Check(events.Contains("working_state_saved") && events.Contains("compacted"),
+                    $"Missing expected events: {string.Join(",", events)}");
+                Check(File.Exists(resolvedWorkspace!), "Working state file was not written to disk.");
+                Check(resumedRequestText.Contains("Keep strict UTF-8 and API v2 compatibility", StringComparison.Ordinal)
+                      && resumedRequestText.Contains("Update TestParser.cs", StringComparison.Ordinal),
+                    "Rehydrated working state was not injected into resumed request.");
+
+                // 5. Verify Pinned section survives a second snapshot update
+                WorkingMemoryStore.SaveSnapshot(
+                    resolvedWorkspace!,
+                    new WorkingStateSnapshot("Now working on TestParser edge cases", "Step 2", "TestParser.cs", "", "", "Run tests"),
+                    null,
+                    NullWorkflowSink.Instance);
+                var diskText = File.ReadAllText(resolvedWorkspace!, Encoding.UTF8);
+                Check(diskText.Contains("Keep strict UTF-8 and API v2 compatibility", StringComparison.Ordinal)
+                      && diskText.Contains("Now working on TestParser edge cases", StringComparison.Ordinal),
+                    "Second working state save lost earlier pinned goal.");
+            }
+            finally
+            {
+                cts.Cancel();
+                try { listener.Stop(); listener.Close(); } catch { }
+                try { serverTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRoot, true); } catch (IOException) { }
+        }
+    }
+
+    private static void TestStrataSupport()
+    {
+        static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what); }
+
+        var tmpRoot = Path.Combine(Path.GetTempPath(), $"ao-strata-test-{Guid.NewGuid():N}");
+        var bundleDir = Path.Combine(tmpRoot, "qwen4-35b-a3b");
+        var tokDir = Path.Combine(bundleDir, "main");
+        Directory.CreateDirectory(tokDir);
+
+        try
+        {
+            var primaryPath = Path.Combine(bundleDir, "Qwen4-35B-A3B-Compact.strata");
+            var plePath = Path.Combine(bundleDir, "Qwen4-35B-A3B-PLE-Q4.gguf");
+            var mtpPath = Path.Combine(bundleDir, "Qwen4-35B-A3B-MTP.strata");
+            var visionPath = Path.Combine(bundleDir, "Qwen4-35B-A3B-Vision.strata");
+
+            File.WriteAllBytes(primaryPath, new byte[64]);
+            File.WriteAllText(primaryPath + ".done", "ok", Encoding.UTF8);
+            File.WriteAllBytes(plePath, new byte[32]);
+            File.WriteAllText(plePath + ".done", "ok", Encoding.UTF8);
+            File.WriteAllBytes(mtpPath, new byte[16]);
+            File.WriteAllBytes(visionPath, new byte[24]);
+            File.WriteAllText(visionPath + ".done", "ok", Encoding.UTF8);
+
+            File.WriteAllText(Path.Combine(tokDir, "tokenizer_config.json"),
+                "{\"model_max_length\":262144,\"chat_template\":\"{% if enable_thinking %}<think>{% endif %}\"}",
+                Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tokDir, "config.json"),
+                "{\"max_position_embeddings\":262144,\"architectures\":[\"Qwen4ForCausalLM\"]}",
+                Encoding.UTF8);
+
+            var packages = StrataPackageResolver.FindPackages(tmpRoot, includeDefaultStrataDir: false);
+            Check(packages.Count == 1, $"Expected 1 strata package, got {packages.Count}");
+            var pkg = packages[0];
+            Check(pkg.Name == "Qwen4-35B-A3B-Compact", $"Unexpected strata name: {pkg.Name}");
+            Check(string.Equals(pkg.PleGgufPath, plePath, StringComparison.OrdinalIgnoreCase), "PLE GGUF sidecar not linked.");
+            Check(string.Equals(pkg.MtpPath, mtpPath, StringComparison.OrdinalIgnoreCase), "MTP sidecar not linked.");
+            Check(string.Equals(pkg.VisionPath, visionPath, StringComparison.OrdinalIgnoreCase), "Vision sidecar not linked.");
+            Check(string.Equals(pkg.TokenizerDir, tokDir, StringComparison.OrdinalIgnoreCase), "Tokenizer dir not linked.");
+            Check(pkg.MaxContextLength == 262144, $"Unexpected MaxContextLength: {pkg.MaxContextLength}");
+            Check(pkg.SupportsThinking && pkg.SupportsVision && pkg.SupportsMtp, "Expected thinking, vision, and MTP flags.");
+
+            var localGgufs = LauncherLogic.FindLocalGgufs(tmpRoot, Path.Combine(tmpRoot, "no-hub"));
+            Check(!localGgufs.Any(g => g.File.Contains("PLE", StringComparison.OrdinalIgnoreCase)),
+                "PLE sidecar GGUF should be excluded from standalone GGUF discovery.");
+
+            var autoLoad = new JsonObject
+            {
+                ["model_path"] = "Qwen4-35B-A3B-Compact",
+                ["gguf_file"] = primaryPath,
+                ["engine_type"] = "auto",
+                ["max_seq_length"] = 32768,
+                ["strata_ple_io"] = "direct",
+                ["strata_vram_reserve_mib"] = 768,
+                ["strata_kv_type"] = "int8",
+                ["strata_enable_mtp"] = "on",
+                ["strata_enable_vision"] = "on",
+            };
+
+            Check(string.Equals(LauncherLogic.ResolveModelFile(autoLoad, tmpRoot, ""), primaryPath, StringComparison.OrdinalIgnoreCase),
+                "ResolveModelFile failed to resolve .strata bundle.");
+            Check(LauncherLogic.ResolveGguf(autoLoad, tmpRoot, "") is null,
+                "ResolveGguf should return null for .strata explicit path.");
+            Check(LauncherLogic.IsThinkingModel("Qwen4-35B-A3B-Compact", autoLoad, tmpRoot, ""),
+                "IsThinkingModel failed for thinking .strata bundle.");
+            Check(LauncherLogic.CanSee(autoLoad, tmpRoot, ""),
+                "CanSee should be true when Vision sidecar is present and enabled.");
+
+            var blindLoad = (JsonObject)autoLoad.DeepClone();
+            blindLoad["strata_enable_vision"] = "off";
+            Check(!LauncherLogic.CanSee(blindLoad, tmpRoot, ""),
+                "CanSee should respect strata_enable_vision=off.");
+
+            Check(LlamaManager.ResolveEngineType(autoLoad, primaryPath) == EngineType.Strata,
+                "Auto engine resolution failed to detect Strata.");
+            var forcedLlama = new JsonObject { ["engine_type"] = "llama_cpp", ["gguf_file"] = primaryPath };
+            Check(LlamaManager.ResolveEngineType(forcedLlama, primaryPath) == EngineType.LlamaCpp,
+                "Explicit llama_cpp override failed.");
+            Check(LlamaManager.ResolveEngineType(new JsonObject { ["engine_type"] = "auto" }, "model.gguf") == EngineType.LlamaCpp,
+                "Auto engine resolution failed for GGUF.");
+            Check(LlamaManager.ResolveEngineType(new JsonObject { ["engine_type"] = "strata" }, "model.gguf") == EngineType.Strata,
+                "Explicit strata override failed.");
+
+            var capsFull = StrataBackend.ParseCapabilities(
+                "--model --ple-gguf --ple-io --vram-reserve-mib --kv --max-ctx --mtp --spec --vision --device",
+                "strata-q4-lite.exe");
+            var argsFull = StrataBackend.BuildEngineArgs(pkg, autoLoad, capsFull, NullWorkflowSink.Instance);
+            Check(argsFull.Contains("--model") && argsFull.Contains(primaryPath)
+                && argsFull.Contains("--ple-gguf") && argsFull.Contains(plePath)
+                && argsFull.Contains("--ple-io") && argsFull.Contains("direct")
+                && argsFull.Contains("--max-ctx") && argsFull.Contains("32768")
+                && argsFull.Contains("--vram-reserve-mib") && argsFull.Contains("768")
+                && argsFull.Contains("--kv") && argsFull.Contains("int8")
+                && argsFull.Contains("--mtp") && argsFull.Contains("--spec")
+                && argsFull.Contains("--vision"),
+                $"Full Strata args missing expected flags: {string.Join(' ', argsFull)}");
+
+            var capsMin = StrataBackend.ParseCapabilities("--native --max-context --vram-reserve", "strata-q4-lite.exe");
+            var argsMin = StrataBackend.BuildEngineArgs(pkg, autoLoad, capsMin, NullWorkflowSink.Instance);
+            Check(!argsMin.Contains("--model") && !argsMin.Contains("--ple-io") && !argsMin.Contains("--kv")
+                && !argsMin.Contains("--mtp") && !argsMin.Contains("--vision")
+                && argsMin.Contains("--max-context") && argsMin.Contains("--vram-reserve"),
+                $"Minimal capability filtering failed: {string.Join(' ', argsMin)}");
+
+            var cfgNode = JsonNode.Parse(StrataBackend.BuildRuntimeConfigJson(
+                @"C:\Strata\strata-q4-lite.exe", pkg, argsFull, autoLoad, Path.Combine(tmpRoot, "strata.log")))!.AsObject();
+            Check(cfgNode["arch"]?.ToString() == "qwen4exp_q4_lite"
+                && cfgNode["kv"]?.ToString() == "int8"
+                && cfgNode["model_name"]?.ToString() == "Qwen4-35B-A3B-Compact"
+                && cfgNode["args"] is JsonArray arr && arr.Count == argsFull.Count,
+                "BuildRuntimeConfigJson produced unexpected config payload.");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRoot, true); } catch (IOException) { }
         }
     }
 }

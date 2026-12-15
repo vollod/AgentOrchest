@@ -54,8 +54,8 @@ public partial class MainWindow
         SlideColumn(page, collapsed: true, slide);
     }
 
-    // The pages that take the right column in place of the rail: the browser, the editor and the terminal.
-    private FrameworkElement[] ColumnPages => [BrowserPanel, EditorPanel, TerminalPanel];
+    // The pages that take the right column in place of the rail: the browser, the editor, the terminal and MCP integrations.
+    private FrameworkElement[] ColumnPages => [BrowserPanel, EditorPanel, TerminalPanel, IntegrationsPanel];
 
     // Shows one of them: from the rail the column slides open; from another of them the pages swap in place.
     private void ShowColumnPage(FrameworkElement page)

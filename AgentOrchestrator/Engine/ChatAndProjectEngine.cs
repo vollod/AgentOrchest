@@ -778,7 +778,7 @@ public static class PiEngine
         {
             var fn = t["function"] as JsonObject;
             var fnName = fn?["name"]?.ToString() ?? "";
-            if (!PiGatewayTools.Contains(fnName))
+            if (!PiGatewayTools.Contains(fnName) && !fnName.StartsWith("mcp_", StringComparison.Ordinal))
                 continue;
             var spec = new JsonObject
             {
@@ -1702,6 +1702,12 @@ public static class ChatAndCodeWorkflow
         var model = await LlamaManager.EnsureModelAsync(client, role, sink, ct).ConfigureAwait(false);
         var fullMessages = new List<EngineMessage> { new() { Role = "system", Content = system } };
         fullMessages.AddRange(ImageAndExtras.PlainPictures(messages));
+        if (!string.IsNullOrEmpty(client.WorkingStatePath)
+            && File.Exists(client.WorkingStatePath)
+            && !fullMessages.Any(m => m.Content.Contains(WorkingMemoryStore.BlockStartMark, StringComparison.Ordinal)))
+        {
+            WorkingMemoryStore.RehydrateMessages(fullMessages, client.WorkingStatePath);
+        }
         var reply = await client.CompleteAsync(
             model,
             fullMessages,
@@ -1841,6 +1847,8 @@ public static class ChatAndCodeWorkflow
         var (tools, handlers, note) = ImageAndExtras.BuildRequestExtras(request, sink);
         var (pcTools, pcHandlers, pcNote) = BrowserAndComputerTools.ChatPcAccess(request, bridge, sink, root);
         var turnConfig = ConfigAndRoles.WithEffort(config, request);
+        if (ReferenceEquals(turnConfig, config))
+            turnConfig = config.DeepClone().AsObject();
         var role = request["worker"]?.ToString();
         if (string.IsNullOrWhiteSpace(role))
             role = "planner";
@@ -1849,6 +1857,12 @@ public static class ChatAndCodeWorkflow
 
         var (leadExtras, research) = DelegationService.WithResearch(handlers);
         var pcFolders = BrowserAndComputerTools.ChatPcFolders(request, root);
+        var chatFolder = pcFolders.Count > 0
+            ? pcFolders[0].Path
+            : (request["folders"] is JsonArray reqFolders && reqFolders.Count > 0 ? reqFolders[0]?["path"]?.ToString() : null);
+        var workingStatePath = WorkingMemoryStore.ResolveStateFilePath(chatFolder, request["session"]?.ToString());
+        if (!string.IsNullOrEmpty(workingStatePath))
+            turnConfig["_working_state_path"] = workingStatePath;
         var delegator = new DelegationService.DelegatorInstance(
             turnConfig,
             tools,
@@ -1931,6 +1945,7 @@ public static class ChatAndCodeWorkflow
             request,
             sink,
             workflowRoot: root,
+            workingStatePath: workingStatePath,
             ct: ct).ConfigureAwait(false);
 
         var text = await ChatCallAsync(
@@ -2198,6 +2213,11 @@ public static class ChatAndCodeWorkflow
             root);
 
         var turnConfig = ConfigAndRoles.WithEffort(config, request);
+        if (ReferenceEquals(turnConfig, config))
+            turnConfig = config.DeepClone().AsObject();
+        var workingStatePath = WorkingMemoryStore.ResolveStateFilePath(folders[0].Path, request["session"]?.ToString());
+        if (!string.IsNullOrEmpty(workingStatePath))
+            turnConfig["_working_state_path"] = workingStatePath;
         var plainConfig = config;
 
         if (action == "write_project")
@@ -2294,6 +2314,11 @@ public static class ChatAndCodeWorkflow
             root);
 
         var turnConfig = ConfigAndRoles.WithEffort(config, req);
+        if (ReferenceEquals(turnConfig, config))
+            turnConfig = config.DeepClone().AsObject();
+        var workingStatePath = WorkingMemoryStore.ResolveStateFilePath(projFull, req["session"]?.ToString());
+        if (!string.IsNullOrEmpty(workingStatePath))
+            turnConfig["_working_state_path"] = workingStatePath;
         var title = ConfigAndRoles.DisplayName(turnConfig, "planner");
         var statePath = Path.Combine(projFull, "STATE.md");
         var rawWorkflow = req["workflow"]?.ToString();

@@ -47,7 +47,7 @@ public partial class MainWindow
         var key = $"{s.Version}|{s.Folder}|{s.Hub}|{s.Load?.ToJsonString()}";
         return _webGguf.TryGetValue(key, out var hit) ? Task.FromResult(hit) : Task.Run(() =>
         {
-            var (meta, files, head) = VramEstimate.Read(LauncherLogic.ResolveGguf(s.Load, s.Folder, s.Hub));
+            var (meta, files, head) = VramEstimate.Read(LauncherLogic.ResolveModelFile(s.Load, s.Folder, s.Hub));
             return _webGguf[key] = new(meta, files, head);
         });
     }

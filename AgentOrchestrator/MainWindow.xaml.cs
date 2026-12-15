@@ -99,6 +99,7 @@ public partial class MainWindow : Window
         InitVoice();
         _initializing = false;
         InitChat();
+        InitMcp();
         InitSidebarGlide();
         InitAutoScroll();
         StoreDo(_store.Load);
@@ -6063,19 +6064,28 @@ public partial class MainWindow : Window
         }
     }
 
-    // Installed GGUF models: the files the engine itself would find (models folder and Hugging Face cache), no server needed.
+    // Installed models: GGUF files (models folder and HF cache) plus composite .strata bundles, no server needed.
     private async Task<List<ModelChoice>> FetchModelChoicesAsync() =>
-        (await Task.Run(() => LauncherLogic.FindLocalGgufs(_settings.ModelsFolder, LauncherLogic.HubCache())))
-            .Select(g =>
-            {
-                if (g.Repo.Length > 0)
+        await Task.Run(() =>
+        {
+            var ggufs = LauncherLogic.FindLocalGgufs(_settings.ModelsFolder, LauncherLogic.HubCache())
+                .Select(g =>
                 {
-                    var tail = g.Repo.Split('/')[^1];
-                    return new ModelChoice(ModelShare.DisplayId(g), g.Repo, g.Repo, g.Variant.Length > 0 ? g.Variant : null, tail);
-                }
-                var name = Path.GetFileNameWithoutExtension(g.File);
-                return new ModelChoice(name, name, name, g.Variant.Length > 0 ? g.Variant : null, name, g.File);
-            }).DistinctBy(c => c.Label).OrderBy(c => c.Label, StringComparer.OrdinalIgnoreCase).ToList();
+                    if (g.Repo.Length > 0)
+                    {
+                        var tail = g.Repo.Split('/')[^1];
+                        return new ModelChoice(ModelShare.DisplayId(g), g.Repo, g.Repo, g.Variant.Length > 0 ? g.Variant : null, tail);
+                    }
+                    var name = Path.GetFileNameWithoutExtension(g.File);
+                    return new ModelChoice(name, name, name, g.Variant.Length > 0 ? g.Variant : null, name, g.File);
+                });
+            var strata = Engine.StrataPackageResolver.FindPackages(_settings.ModelsFolder)
+                .Select(pkg => new ModelChoice($"{pkg.Name}  ·  Strata", pkg.Name, pkg.Name, pkg.QuantHint, pkg.Name, pkg.PrimaryPath));
+            return ggufs.Concat(strata)
+                .DistinctBy(c => c.Label)
+                .OrderBy(c => c.Label, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        });
 
     // ---------------------------------------------------------------- navigation, theme, window chrome
 
@@ -6426,6 +6436,7 @@ public partial class MainWindow : Window
         RefreshChatTarget();
         RefreshLeadChip();
         RefreshChatInput();
+        RefreshMcpUi();
         RefreshExtras();
         RefreshEffort();
         RefreshPermissions();
@@ -6729,6 +6740,7 @@ public partial class MainWindow : Window
         CancelImageGen();
         StopImageServer();
         StopLocalServer();
+        StopMcp();
         _settings.Save();
     }
 

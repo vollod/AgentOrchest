@@ -297,6 +297,10 @@ public partial class MainWindow
         ChatKeepToggle.IsEnabled = !_chatBusy;
         MultiModelOptions.IsEnabled = !_chatBusy && !runActive; // the engine reads it when it starts
         LoadModelsButton.IsEnabled = !_chatBusy && !runActive && _loadingRole is null;
+        var canUnload = !_chatBusy && !runActive && _loadingRole is null
+            && (ModelsLoaded || _settings.ShareHost.Length > 0 || Chatterbox.Loaded || Tts.Loaded || Speech.Loaded || _llamaPorts.Count > 0);
+        UnloadModelsButton.IsEnabled = canUnload;
+        RailUnloadButton.IsEnabled = canUnload;
         CodeFoldersList.IsEnabled = AddCodeFolderButton.IsEnabled = !_chatBusy && !runActive;
         var hasMd = HasProjectMd();
         CodeStartButton.IsEnabled = !_chatBusy && !runActive && _workflowRoot is not null && hasMd;
@@ -616,10 +620,19 @@ public partial class MainWindow
         StopSpeaking();
         StopDictation();
         _ = Task.Run(() => { Chatterbox.Unload(); Tts.Release(); Speech.Release(); });
+        if (!_chatBusy && !IsProjectRunning)
+        {
+            foreach (var card in _cards)
+            {
+                card.ClearLive();
+                card.IsActive = false;
+                card.Status = Loc.T("card.status.idle");
+            }
+        }
         var remote = false;
         if (_settings.ShareHost.Length > 0)
         {
-            LoadModelsButton.IsEnabled = false;
+            LoadModelsButton.IsEnabled = UnloadModelsButton.IsEnabled = RailUnloadButton.IsEnabled = false;
             try
             {
                 using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(30) };
